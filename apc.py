@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+#-------------------------------------------------------------------------------
+# Name:        
+# Purpose:     
 """
 APC - Architecture Project Compiler (Compilador de Proyectos CTE)
 Herramienta multiplataforma para estructurar, organizar y compilar proyectos
@@ -7,6 +10,19 @@ de arquitectura en PDF según el Código Técnico de la Edificación (CTE).
 Requisitos: Python 3.10+, PySide6, pypdf
 Compilación PyInstaller: pyinstaller --noconfirm --onefile --windowed --name APC apc.py
 """
+#
+# Author:      Pedro I. Hernández G. :: Arquitecto
+#
+# Created:     24/nov/2026
+# Copyright:   (c) Pedro I. Hernández G. 2026
+# Licence:     MIT
+#-------------------------------------------------------------------------------
+
+__appname__="Architects Project Compiler"
+__author__ ="Pedro I. Hernández G."
+__version__=""
+__date__   ="25/11/26"
+
 
 import sys
 import logging
@@ -78,7 +94,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import Destination
 
 from PySide6.QtCore import Qt, QThread, Signal, QSize, QPoint
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QKeySequence, QFont
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QTreeWidget, QTreeWidgetItem, QListWidget, QListWidgetItem,
@@ -236,15 +252,30 @@ class ProjectConfig:
     """
     Gestiona la estructura de documentos CTE, la persistencia JSON y las
     operaciones CRUD sobre las secciones y archivos del proyecto.
+
+    Orden natural:
+      - Bloque principal editable: memoria, anexos_memoria, pliego, mediciones, presupuesto
+      - Separador
+      - Final fijo tras separador: adjuntos ("Adjuntos (no visables)")
     """
-    DEFAULT_SECTIONS = [
+    NATURAL_MAIN_SECTIONS = [
         "memoria",
-        "planos",
+        "anexos_memoria",
         "pliego",
         "mediciones",
         "presupuesto",
-        "adjuntos"
     ]
+    ATTACHMENTS_SECTION = "adjuntos"
+    DEFAULT_SECTIONS = NATURAL_MAIN_SECTIONS + [ATTACHMENTS_SECTION]
+
+    SECTION_LABELS = {
+        "memoria": "MEMORIA",
+        "anexos_memoria": "ANEXOS A LA MEMORIA",
+        "pliego": "PLIEGO",
+        "mediciones": "MEDICIONES",
+        "presupuesto": "PRESUPUESTO",
+        "adjuntos": "ADJUNTOS (NO VISABLES)",
+    }
 
     def __init__(self):
         self.project_name: str = "Proyecto_Arquitectura_CTE"
@@ -264,37 +295,123 @@ class ProjectConfig:
         self.add_file_bookmarks = True
         self.add_imported_bookmarks = True
 
+    def get_section_label(self, section: str) -> str:
+        return self.SECTION_LABELS.get(section, section.replace("_", " ").upper())
+
+    def _normalize_order(self) -> None:
+        """Garantiza que 'adjuntos' siempre permanezca al final (tras el separador)."""
+        if self.ATTACHMENTS_SECTION not in self.documentos:
+            self.documentos[self.ATTACHMENTS_SECTION] = []
+        else:
+            adj_items = self.documentos.pop(self.ATTACHMENTS_SECTION)
+            self.documentos[self.ATTACHMENTS_SECTION] = adj_items
+
+    def get_main_sections(self) -> List[str]:
+        self._normalize_order()
+        return [k for k in self.documentos.keys() if k != self.ATTACHMENTS_SECTION]
+
     def get_sections(self) -> List[str]:
+        self._normalize_order()
         return list(self.documentos.keys())
 
     def add_section(self, section_name: str) -> bool:
-        key = section_name.strip().lower()
-        if not key or key in self.documentos:
+        key = section_name.strip().lower().replace(" ", "_")
+        if not key or key in self.documentos or key == self.ATTACHMENTS_SECTION:
             return False
+        adj_items = self.documentos.pop(self.ATTACHMENTS_SECTION, [])
         self.documentos[key] = []
+        self.documentos[self.ATTACHMENTS_SECTION] = adj_items
         return True
 
     def rename_section(self, old_name: str, new_name: str) -> bool:
-        new_key = new_name.strip().lower()
-        if old_name not in self.documentos or not new_key or new_key in self.documentos:
+        if old_name == self.ATTACHMENTS_SECTION:
+            return False
+        new_key = new_name.strip().lower().replace(" ", "_")
+        if (
+            old_name not in self.documentos
+            or not new_key
+            or new_key == self.ATTACHMENTS_SECTION
+            or (new_key in self.documentos and new_key != old_name)
+        ):
             return False
         new_dict: Dict[str, List[DocumentItem]] = {}
         for k, v in self.documentos.items():
             new_dict[new_key if k == old_name else k] = v
         self.documentos = new_dict
+        self._normalize_order()
         return True
 
     def remove_section(self, section_name: str) -> bool:
-        if section_name in self.documentos and len(self.documentos) > 1:
+        if section_name == self.ATTACHMENTS_SECTION:
+            return False
+        main_secs = self.get_main_sections()
+        if section_name in self.documentos and len(main_secs) > 1:
             del self.documentos[section_name]
+            self._normalize_order()
             return True
         return False
+
+    def move_section(self, section_name: str, delta: int) -> bool:
+        """Desplaza una sección del bloque principal hacia arriba (-1) o abajo (+1)."""
+        if section_name == self.ATTACHMENTS_SECTION or section_name not in self.documentos:
+            return False
+        main = self.get_main_sections()
+        if section_name not in main:
+            return False
+        idx = main.index(section_name)
+        new_idx = idx + delta
+        if new_idx < 0 or new_idx >= len(main):
+            return False
+        main.pop(idx)
+        main.insert(new_idx, section_name)
+        self._rebuild_with_main_order(main)
+        return True
+
+    def move_section_to_index(self, section_name: str, target_main_idx: int) -> bool:
+        """Coloca una sección del bloque principal en target_main_idx (0..len(main)-1)."""
+        if section_name == self.ATTACHMENTS_SECTION or section_name not in self.documentos:
+            return False
+        main = self.get_main_sections()
+        if section_name not in main:
+            return False
+        old_idx = main.index(section_name)
+        if target_main_idx < 0 or target_main_idx >= len(main) or old_idx == target_main_idx:
+            return False
+        main.pop(old_idx)
+        main.insert(target_main_idx, section_name)
+        self._rebuild_with_main_order(main)
+        return True
+
+    def restore_natural_section_order(self) -> None:
+        """Restaura el orden natural de los capítulos principales y mantiene 'adjuntos' al final."""
+        main = self.get_main_sections()
+        ordered: List[str] = []
+        for s in self.NATURAL_MAIN_SECTIONS:
+            if s in main:
+                ordered.append(s)
+        for s in main:
+            if s not in ordered:
+                ordered.append(s)
+        self._rebuild_with_main_order(ordered)
+
+    def _rebuild_with_main_order(self, main_order: List[str]) -> None:
+        adj_items = self.documentos.get(self.ATTACHMENTS_SECTION, [])
+        new_dict: Dict[str, List[DocumentItem]] = {}
+        for sec in main_order:
+            if sec in self.documentos:
+                new_dict[sec] = self.documentos[sec]
+        for sec, items in self.documentos.items():
+            if sec not in new_dict and sec != self.ATTACHMENTS_SECTION:
+                new_dict[sec] = items
+        new_dict[self.ATTACHMENTS_SECTION] = adj_items
+        self.documentos = new_dict
 
     def add_document(self, section: str, file_path: str, page_range: str = "all") -> DocumentItem:
         if section not in self.documentos:
             self.documentos[section] = []
         item = DocumentItem(file_path=file_path, page_range=page_range)
         self.documentos[section].append(item)
+        self._normalize_order()
         return item
 
     def duplicate_document(self, section: str, index: int) -> Optional[DocumentItem]:
@@ -345,6 +462,7 @@ class ProjectConfig:
         return False
 
     def to_json_dict(self) -> dict:
+        self._normalize_order()
         return {
             "proyecto": self.project_name,
             "opciones": {
@@ -390,6 +508,7 @@ class ProjectConfig:
             ]
 
         self.documentos = loaded_docs
+        self._normalize_order()
         self.project_name = data.get("proyecto", target.stem)
         opts = data.get("opciones", {})
         self.add_section_cover_bookmarks = opts.get("marcadores_seccion", True)
@@ -439,10 +558,6 @@ class PDFCompilerWorker(QThread):
         self.output_path = output_path
 
     def _extract_outline_tree(self, reader: PdfReader) -> List[Dict[str, Any]]:
-        """
-        Extrae el árbol de marcadores (outline) de un PdfReader como lista de nodos:
-        {"title": str, "page_0based": int, "children": [...]}
-        """
         raw_outline = reader.outline
         if not raw_outline:
             return []
@@ -489,12 +604,6 @@ class PDFCompilerWorker(QThread):
         page_map: Dict[int, int],
         parent_outline: Any
     ) -> None:
-        """
-        Añade los marcadores importados cuyas páginas de origen están incluidas
-        en page_map (src_page_0based -> compiled_page_0based).
-        Si un nodo padre no tiene página incluida en page_map, sus hijos válidos
-        se promueven directamente al parent_outline actual.
-        """
         for node in nodes:
             src_p = node.get("page_0based")
             title = node.get("title", "Marcador")
@@ -535,13 +644,14 @@ class PDFCompilerWorker(QThread):
         try:
             for idx, (section, item) in enumerate(tasks, start=1):
                 file_name = Path(item.file_path).name
+                sec_label = self.config.get_section_label(section)
                 LOGGER.debug(
                     "Paso %d/%d | Sección='%s' | Archivo='%s' | Rango='%s' | GenBM=%s",
                     idx, total_steps, section, item.file_path, item.page_range, item.generate_bookmarks
                 )
                 self.progress_updated.emit(
                     int(((idx - 1) / total_steps) * 100),
-                    f"Procesando [{section.upper()}]: {file_name}..."
+                    f"Procesando [{sec_label}]: {file_name}..."
                 )
 
                 if not Path(item.file_path).is_file():
@@ -578,7 +688,7 @@ class PDFCompilerWorker(QThread):
                 if self.config.add_section_cover_bookmarks:
                     if section not in section_outlines:
                         section_outlines[section] = writer.add_outline_item(
-                            title=section.upper(),
+                            title=sec_label,
                             page_number=doc_start_page_0based
                         )
                     sec_outline = section_outlines[section]
@@ -707,7 +817,7 @@ class DocumentStackWidget(QListWidget):
 
 
 class SectionTreeWidget(QTreeWidget):
-    """Árbol lateral de estructura CTE con soporte para soltar archivos."""
+    """Árbol lateral de estructura CTE con separador visual y soporte para soltar archivos."""
     files_dropped_on_section = Signal(str, list)
 
     def __init__(self, parent=None):
@@ -726,7 +836,7 @@ class SectionTreeWidget(QTreeWidget):
     def dragMoveEvent(self, event):
         if event.mimeData().hasUrls():
             item = self.itemAt(event.position().toPoint())
-            if item:
+            if item and item.data(0, Qt.ItemDataRole.UserRole):
                 self.setCurrentItem(item)
             event.acceptProposedAction()
         else:
@@ -1187,7 +1297,7 @@ class APCMainWindow(QMainWindow):
         kpi_layout.setSpacing(12)
 
         self.kpi_project = self._make_kpi_card("PROYECTO CTE", self.config.project_name)
-        self.kpi_sections = self._make_kpi_card("CAPÍTULOS / SECCIONES", "6")
+        self.kpi_sections = self._make_kpi_card("CAPÍTULOS / SECCIONES", str(len(self.config.get_main_sections())))
         self.kpi_files = self._make_kpi_card("ACTIVOS / EXCLUIDOS", "0 / 0")
         self.kpi_pages = self._make_kpi_card("PÁGINAS A COMPILAR", "0")
 
@@ -1208,12 +1318,8 @@ class APCMainWindow(QMainWindow):
         left_header = QHBoxLayout()
         lbl_sec = QLabel("ESTRUCTURA DOCUMENTAL (CTE)")
         lbl_sec.setStyleSheet("font-weight: 700; color: #94a3b8; font-size: 12px;")
-        btn_add_sec = QPushButton("+ Capítulo")
-        btn_add_sec.setToolTip("Añadir una nueva sección al árbol del proyecto")
-        btn_add_sec.clicked.connect(self._action_add_section)
         left_header.addWidget(lbl_sec)
         left_header.addStretch()
-        left_header.addWidget(btn_add_sec)
         left_layout.addLayout(left_header)
 
         self.tree_sections = SectionTreeWidget()
@@ -1231,7 +1337,7 @@ class APCMainWindow(QMainWindow):
         right_layout.setSpacing(8)
 
         stack_header = QHBoxLayout()
-        self.lbl_active_section = QLabel("SECCIÓN: MEMORIA")
+        self.lbl_active_section = QLabel("CAPÍTULO ACTIVO: MEMORIA")
         self.lbl_active_section.setStyleSheet("font-weight: 700; font-size: 15px; color: #60a5fa;")
 
         self.btn_add_pdf = QPushButton("+ Añadir PDF(s)")
@@ -1254,7 +1360,7 @@ class APCMainWindow(QMainWindow):
         right_layout.addLayout(stack_header)
 
         lbl_hint = QLabel(
-            "Arrastre archivos .pdf aquí desde el explorador, reordene arrastrando o use clic derecho para opciones avanzadas."
+            "Arrastre archivos .pdf aquí, reordene documentos o use clic derecho sobre capítulos/documentos."
         )
         lbl_hint.setStyleSheet("color: #64748b; font-size: 11px;")
         right_layout.addWidget(lbl_hint)
@@ -1269,7 +1375,7 @@ class APCMainWindow(QMainWindow):
         right_layout.addWidget(self.list_stack)
 
         splitter.addWidget(right_panel)
-        splitter.setSizes([310, 900])
+        splitter.setSizes([320, 890])
         root_layout.addWidget(splitter, stretch=1)
 
         footer_layout = QHBoxLayout()
@@ -1373,12 +1479,28 @@ class APCMainWindow(QMainWindow):
     def _refresh_kpis(self):
         active_files, total_pages, errors, excluded_files = self.config.get_summary_stats()
         self.kpi_project.value_label.setText(self.config.project_name)
-        self.kpi_sections.value_label.setText(str(len(self.config.documentos)))
+        self.kpi_sections.value_label.setText(str(len(self.config.get_main_sections())))
         self.kpi_files.value_label.setText(f"{active_files} / {excluded_files}")
         self.kpi_pages.value_label.setText(str(total_pages))
 
         if errors > 0:
             self.status_bar.showMessage(f"Atención: {errors} archivo(s) no localizado(s) en disco.")
+
+    def _add_section_tree_row(self, sec: str) -> QTreeWidgetItem:
+        items = self.config.documentos[sec]
+        active_cnt = sum(1 for i in items if i.included)
+        excl_cnt = sum(1 for i in items if not i.included)
+        pages_cnt = sum(i.get_selected_page_count() for i in items if i.included)
+
+        excl_label = f" | {excl_cnt} excl" if excl_cnt > 0 else ""
+        label = self.config.get_section_label(sec)
+        tree_item = QTreeWidgetItem(self.tree_sections)
+        tree_item.setText(0, f"📁  {label}   ({active_cnt} act{excl_label} | {pages_cnt} pág)")
+        tree_item.setData(0, Qt.ItemDataRole.UserRole, sec)
+
+        if sec == self.current_section:
+            self.tree_sections.setCurrentItem(tree_item)
+        return tree_item
 
     def _refresh_tree(self):
         self.tree_sections.blockSignals(True)
@@ -1388,19 +1510,22 @@ class APCMainWindow(QMainWindow):
         if self.current_section not in sections and sections:
             self.current_section = sections[0]
 
-        for sec in sections:
-            items = self.config.documentos[sec]
-            active_cnt = sum(1 for i in items if i.included)
-            excl_cnt = sum(1 for i in items if not i.included)
-            pages_cnt = sum(i.get_selected_page_count() for i in items if i.included)
+        main_sections = self.config.get_main_sections()
+        for sec in main_sections:
+            self._add_section_tree_row(sec)
 
-            excl_label = f" | {excl_cnt} excl" if excl_cnt > 0 else ""
-            tree_item = QTreeWidgetItem(self.tree_sections)
-            tree_item.setText(0, f"📁  {sec.upper()}   ({active_cnt} act{excl_label} | {pages_cnt} pág)")
-            tree_item.setData(0, Qt.ItemDataRole.UserRole, sec)
+        # Separador visual antes del capítulo de adjuntos
+        sep_item = QTreeWidgetItem(self.tree_sections)
+        sep_item.setText(0, "")
+        sep_item.setFlags(Qt.ItemFlag.NoItemFlags)
+        sep_item.setData(0, Qt.ItemDataRole.UserRole, None)
+        sep_font = sep_item.font(0)
+        sep_font.setPointSize(10)
+        sep_item.setFont(0, sep_font)
+        sep_item.setForeground(0, Qt.GlobalColor.darkGray)
 
-            if sec == self.current_section:
-                self.tree_sections.setCurrentItem(tree_item)
+        # Capítulo fijo al final tras el separador
+        self._add_section_tree_row(self.config.ATTACHMENTS_SECTION)
 
         self.tree_sections.blockSignals(False)
 
@@ -1409,7 +1534,7 @@ class APCMainWindow(QMainWindow):
         self.list_stack.clear()
 
         sec = self.current_section
-        self.lbl_active_section.setText(f"CAPÍTULO ACTIVO: {sec.upper()}")
+        self.lbl_active_section.setText(f"CAPÍTULO ACTIVO: {self.config.get_section_label(sec)}")
         items = self.config.documentos.get(sec, [])
 
         for idx, doc_item in enumerate(items):
@@ -1457,7 +1582,9 @@ class APCMainWindow(QMainWindow):
             LOGGER.info("Añadidos %d PDF(s) por Drag&Drop a '%s'.", added_pdfs, section)
             self.current_section = section
             self._refresh_all()
-            self.status_bar.showMessage(f"Añadido(s) {added_pdfs} PDF(s) a '{section.upper()}'.")
+            self.status_bar.showMessage(
+                f"Añadido(s) {added_pdfs} PDF(s) a '{self.config.get_section_label(section)}'."
+            )
 
     def _on_section_selected(self, current: QTreeWidgetItem, _previous: QTreeWidgetItem):
         if current:
@@ -1470,7 +1597,9 @@ class APCMainWindow(QMainWindow):
         if self.config.reorder_document(self.current_section, old_idx, new_idx):
             self._refresh_all()
             self.list_stack.setCurrentRow(new_idx)
-            self.status_bar.showMessage(f"Orden actualizado en '{self.current_section.upper()}'.")
+            self.status_bar.showMessage(
+                f"Orden actualizado en '{self.config.get_section_label(self.current_section)}'."
+            )
 
     def _move_selected_doc(self, delta: int):
         row = self.list_stack.currentRow()
@@ -1526,23 +1655,54 @@ class APCMainWindow(QMainWindow):
         act_add_sec = menu.addAction("➕ Nuevo capítulo / sección...")
         act_add_sec.triggered.connect(self._action_add_section)
 
+        act_restore_order = menu.addAction("↺ Restaurar orden natural CTE")
+        act_restore_order.triggered.connect(self._action_restore_natural_order)
+
         if item:
             sec = item.data(0, Qt.ItemDataRole.UserRole)
-            menu.addSeparator()
+            if sec:
+                sec_label = self.config.get_section_label(sec)
+                is_attachments = (sec == self.config.ATTACHMENTS_SECTION)
+                main_secs = self.config.get_main_sections()
 
-            act_add_pdf = menu.addAction(f"📄 Añadir PDF(s) a '{sec.upper()}'...")
-            act_add_pdf.triggered.connect(lambda: self._action_add_pdfs(sec))
-
-            act_rename = menu.addAction("✏️ Renombrar capítulo...")
-            act_rename.triggered.connect(lambda: self._action_rename_section(sec))
-
-            act_clear = menu.addAction("🧹 Vaciar documentos del capítulo")
-            act_clear.triggered.connect(lambda: self._action_clear_section(sec))
-
-            if len(self.config.documentos) > 1:
                 menu.addSeparator()
-                act_del = menu.addAction("🗑️ Eliminar capítulo")
-                act_del.triggered.connect(lambda: self._action_remove_section(sec))
+
+                act_add_pdf = menu.addAction(f"📄 Añadir PDF(s) a '{sec_label}'...")
+                act_add_pdf.triggered.connect(lambda: self._action_add_pdfs(sec))
+
+                if not is_attachments:
+                    idx_main = main_secs.index(sec) if sec in main_secs else -1
+
+                    act_sec_up = menu.addAction("▲ Subir capítulo")
+                    act_sec_up.setEnabled(idx_main > 0)
+                    act_sec_up.triggered.connect(lambda: self._action_move_section(sec, -1))
+
+                    act_sec_down = menu.addAction("▼ Bajar capítulo")
+                    act_sec_down.setEnabled(0 <= idx_main < len(main_secs) - 1)
+                    act_sec_down.triggered.connect(lambda: self._action_move_section(sec, 1))
+
+                    pos_menu = menu.addMenu("↕ Mover capítulo a posición...")
+                    for target_idx, other_sec in enumerate(main_secs):
+                        act_p = pos_menu.addAction(
+                            f"{target_idx + 1}. {self.config.get_section_label(other_sec)}"
+                        )
+                        act_p.setEnabled(target_idx != idx_main)
+                        act_p.triggered.connect(
+                            lambda checked=False, s=sec, ti=target_idx: self._action_move_section_to(s, ti)
+                        )
+
+                    menu.addSeparator()
+
+                    act_rename = menu.addAction("✏️ Renombrar capítulo...")
+                    act_rename.triggered.connect(lambda: self._action_rename_section(sec))
+
+                act_clear = menu.addAction("🧹 Vaciar documentos del capítulo")
+                act_clear.triggered.connect(lambda: self._action_clear_section(sec))
+
+                if not is_attachments and len(main_secs) > 1:
+                    menu.addSeparator()
+                    act_del = menu.addAction("🗑️ Eliminar capítulo")
+                    act_del.triggered.connect(lambda: self._action_remove_section(sec))
 
         menu.exec(self.tree_sections.viewport().mapToGlobal(pos))
 
@@ -1589,7 +1749,7 @@ class APCMainWindow(QMainWindow):
         move_menu = menu.addMenu("➡️ Mover a capítulo")
         for target_sec in self.config.get_sections():
             if target_sec != self.current_section:
-                act_m = move_menu.addAction(target_sec.upper())
+                act_m = move_menu.addAction(self.config.get_section_label(target_sec))
                 act_m.triggered.connect(
                     lambda checked=False, dst=target_sec: self._action_move_doc_section(row, dst)
                 )
@@ -1597,7 +1757,7 @@ class APCMainWindow(QMainWindow):
         copy_menu = menu.addMenu("📑 Copiar a capítulo")
         for target_sec in self.config.get_sections():
             if target_sec != self.current_section:
-                act_c = copy_menu.addAction(target_sec.upper())
+                act_c = copy_menu.addAction(self.config.get_section_label(target_sec))
                 act_c.triggered.connect(
                     lambda checked=False, dst=target_sec: self._action_copy_doc_section(row, dst)
                 )
@@ -1630,25 +1790,51 @@ class APCMainWindow(QMainWindow):
 
         menu.exec(self.list_stack.viewport().mapToGlobal(pos))
 
+    def _action_move_section(self, sec: str, delta: int):
+        if self.config.move_section(sec, delta):
+            self._refresh_all()
+            self.status_bar.showMessage(
+                f"Capítulo '{self.config.get_section_label(sec)}' reordenado."
+            )
+
+    def _action_move_section_to(self, sec: str, target_main_idx: int):
+        if self.config.move_section_to_index(sec, target_main_idx):
+            self._refresh_all()
+            self.status_bar.showMessage(
+                f"Capítulo '{self.config.get_section_label(sec)}' movido a posición {target_main_idx + 1}."
+            )
+
+    def _action_restore_natural_order(self):
+        self.config.restore_natural_section_order()
+        self._refresh_all()
+        self.status_bar.showMessage("Orden natural de capítulos restaurado ('Adjuntos' al final).")
+
     def _action_add_section(self):
         name, ok = QInputDialog.getText(
             self, "Nuevo Capítulo", "Nombre de la nueva sección (ej. anexos_calculo):"
         )
         if ok and name.strip():
+            key = name.strip().lower().replace(" ", "_")
+            if key == self.config.ATTACHMENTS_SECTION:
+                QMessageBox.warning(self, "Aviso", "El nombre 'adjuntos' está reservado al final del proyecto.")
+                return
             if self.config.add_section(name):
-                self.current_section = name.strip().lower()
+                self.current_section = key
                 self._refresh_all()
             else:
                 QMessageBox.warning(self, "Aviso", "La sección ya existe o el nombre no es válido.")
 
     def _action_rename_section(self, old_sec: str):
+        if old_sec == self.config.ATTACHMENTS_SECTION:
+            return
         name, ok = QInputDialog.getText(
             self, "Renombrar Capítulo", f"Nuevo nombre para '{old_sec}':", text=old_sec
         )
         if ok and name.strip():
+            new_key = name.strip().lower().replace(" ", "_")
             if self.config.rename_section(old_sec, name):
                 if self.current_section == old_sec:
-                    self.current_section = name.strip().lower()
+                    self.current_section = new_key
                 self._refresh_all()
             else:
                 QMessageBox.warning(self, "Aviso", "No se pudo renombrar la sección.")
@@ -1657,15 +1843,19 @@ class APCMainWindow(QMainWindow):
         if not self.config.documentos.get(sec):
             return
         reply = QMessageBox.question(
-            self, "Vaciar Capítulo", f"¿Eliminar todos los documentos de '{sec.upper()}'?"
+            self, "Vaciar Capítulo", f"¿Eliminar todos los documentos de '{self.config.get_section_label(sec)}'?"
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.config.documentos[sec].clear()
             self._refresh_all()
 
     def _action_remove_section(self, sec: str):
+        if sec == self.config.ATTACHMENTS_SECTION:
+            return
         reply = QMessageBox.question(
-            self, "Eliminar Capítulo", f"¿Eliminar el capítulo '{sec.upper()}' y su lista de documentos?"
+            self,
+            "Eliminar Capítulo",
+            f"¿Eliminar el capítulo '{self.config.get_section_label(sec)}' y su lista de documentos?"
         )
         if reply == QMessageBox.StandardButton.Yes:
             if self.config.remove_section(sec):
@@ -1675,7 +1865,7 @@ class APCMainWindow(QMainWindow):
         sec = target_section or self.current_section
         files, _ = QFileDialog.getOpenFileNames(
             self,
-            f"Seleccionar archivos PDF para {sec.upper()}",
+            f"Seleccionar archivos PDF para {self.config.get_section_label(sec)}",
             "",
             "Archivos PDF (*.pdf)"
         )
@@ -1685,7 +1875,9 @@ class APCMainWindow(QMainWindow):
             LOGGER.info("Añadidos %d PDF(s) vía diálogo a '%s'.", len(files), sec)
             self.current_section = sec
             self._refresh_all()
-            self.status_bar.showMessage(f"{len(files)} archivo(s) añadidos a '{sec.upper()}'.")
+            self.status_bar.showMessage(
+                f"{len(files)} archivo(s) añadidos a '{self.config.get_section_label(sec)}'."
+            )
 
     def _action_duplicate_doc(self, row: int):
         if self.config.duplicate_document(self.current_section, row):
@@ -1696,12 +1888,16 @@ class APCMainWindow(QMainWindow):
     def _action_move_doc_section(self, row: int, dst_section: str):
         if self.config.move_document_to_section(self.current_section, row, dst_section):
             self._refresh_all()
-            self.status_bar.showMessage(f"Documento movido a '{dst_section.upper()}'.")
+            self.status_bar.showMessage(
+                f"Documento movido a '{self.config.get_section_label(dst_section)}'."
+            )
 
     def _action_copy_doc_section(self, row: int, dst_section: str):
         if self.config.copy_document_to_section(self.current_section, row, dst_section):
             self._refresh_all()
-            self.status_bar.showMessage(f"Documento copiado a '{dst_section.upper()}'.")
+            self.status_bar.showMessage(
+                f"Documento copiado a '{self.config.get_section_label(dst_section)}'."
+            )
 
     def _action_remove_doc(self, row: int):
         if self.config.remove_document(self.current_section, row):
