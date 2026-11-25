@@ -1,0 +1,1942 @@
+# -*- coding: utf-8 -*-
+"""
+APC - Architecture Project Compiler (Compilador de Proyectos CTE)
+Herramienta multiplataforma para estructurar, organizar y compilar proyectos
+de arquitectura en PDF según el Código Técnico de la Edificación (CTE).
+
+Requisitos: Python 3.10+, PySide6, pypdf
+Compilación PyInstaller: pyinstaller --noconfirm --onefile --windowed --name APC apc.py
+"""
+
+import sys
+import logging
+import traceback
+from pathlib import Path
+
+
+# ==============================================================================
+# 0. SISTEMA DE LOGGING (apc.log) - INICIALIZADO ANTES DE LIBRERÍAS EXTERNAS
+# ==============================================================================
+
+LOGGER = logging.getLogger("APC")
+
+
+def get_log_file_path() -> Path:
+    """
+    Determina una ruta escribible para apc.log tanto en ejecución directa
+    como en binarios empaquetados con PyInstaller.
+    """
+    if getattr(sys, "frozen", False):
+        base_dir = Path(sys.executable).resolve().parent
+    else:
+        base_dir = Path(__file__).resolve().parent
+
+    candidate = base_dir / "apc.log"
+    try:
+        candidate.touch(exist_ok=True)
+        return candidate
+    except OSError:
+        fallback = Path.home() / "apc.log"
+        fallback.touch(exist_ok=True)
+        return fallback
+
+
+def setup_logging() -> Path:
+    """Configura el logger para guardar trazas de arranque, UI y compilación."""
+    log_path = get_log_file_path()
+    LOGGER.setLevel(logging.DEBUG)
+    LOGGER.handlers.clear()
+
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S"
+    )
+
+    file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(formatter)
+    LOGGER.addHandler(file_handler)
+
+    LOGGER.info("==========================================================")
+    LOGGER.info(
+        "Iniciando APC | Python %s | Frozen=%s",
+        sys.version.split()[0],
+        getattr(sys, "frozen", False)
+    )
+    LOGGER.info("Archivo de log activo en: %s", log_path)
+    return log_path
+
+
+LOG_PATH = setup_logging()
+
+import json
+import copy
+from dataclasses import dataclass
+from typing import List, Dict, Optional, Tuple, Any
+
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import Destination
+
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QPoint
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QSplitter, QTreeWidget, QTreeWidgetItem, QListWidget, QListWidgetItem,
+    QLabel, QPushButton, QLineEdit, QFileDialog, QMessageBox, QMenu,
+    QInputDialog, QProgressBar, QFrame, QCheckBox, QToolBar, QStatusBar,
+    QAbstractItemView, QDialog, QSpinBox, QTextEdit
+)
+
+
+# ==============================================================================
+# 1. UTILIDADES Y PARSEO DE RANGOS DE PÁGINAS
+# ==============================================================================
+
+def parse_page_ranges(range_str: str, max_pages: int) -> List[int]:
+    """
+    Convierte una cadena de rangos (ej. '1-3, 5, 8-10' o 'all') en una lista
+    de índices de página base-0 válidos para pypdf.
+    """
+    clean_str = (range_str or "").strip().lower()
+    if not clean_str or clean_str in ("all", "todas", "todo", "*"):
+        return list(range(max_pages))
+
+    pages: List[int] = []
+    parts = [p.strip() for p in clean_str.split(",") if p.strip()]
+
+    if not parts:
+        raise ValueError("El rango de páginas está vacío.")
+
+    for part in parts:
+        if "-" in part:
+            bounds = part.split("-")
+            if len(bounds) != 2 or not bounds[0].strip().isdigit() or not bounds[1].strip().isdigit():
+                raise ValueError(f"Formato de rango inválido: '{part}'. Use ej. '1-5'.")
+            start = int(bounds[0].strip())
+            end = int(bounds[1].strip())
+            if start < 1 or end > max_pages or start > end:
+                raise ValueError(
+                    f"Rango '{start}-{end}' fuera de límites (el documento tiene {max_pages} páginas)."
+                )
+            pages.extend(range(start - 1, end))
+        else:
+            if not part.isdigit():
+                raise ValueError(f"Número de página inválido: '{part}'.")
+            page_num = int(part)
+            if page_num < 1 or page_num > max_pages:
+                raise ValueError(
+                    f"Página {page_num} fuera de límites (el documento tiene {max_pages} páginas)."
+                )
+            pages.append(page_num - 1)
+
+    return pages
+
+
+def format_size(size_bytes: int) -> str:
+    """Formatea bytes a una cadena legible (KB, MB)."""
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    elif size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / (1024 * 1024):.2f} MB"
+
+
+# ==============================================================================
+# 2. CAPA DE DATOS Y CONFIGURACIÓN (ProjectConfig)
+# ==============================================================================
+
+@dataclass
+class DocumentItem:
+    """Representa un archivo PDF individual dentro de una sección del proyecto."""
+    file_path: str
+    page_range: str = "all"
+    bookmark_title: str = ""
+    included: bool = True
+    generate_bookmarks: bool = True
+    total_pages: int = 0
+    file_size: int = 0
+    exists: bool = True
+
+    def __post_init__(self):
+        self.file_path = str(Path(self.file_path))
+        if not self.bookmark_title:
+            self.bookmark_title = Path(self.file_path).stem
+        self.refresh_metadata()
+
+    def refresh_metadata(self) -> None:
+        """Consulta el archivo físico mediante pypdf para obtener páginas y estado."""
+        p = Path(self.file_path)
+        if p.is_file():
+            self.exists = True
+            self.file_size = p.stat().st_size
+            try:
+                reader = PdfReader(self.file_path)
+                self.total_pages = len(reader.pages)
+            except Exception as exc:
+                LOGGER.warning("No se pudo abrir PDF '%s' con pypdf: %s", self.file_path, exc)
+                self.exists = False
+                self.total_pages = 0
+        else:
+            LOGGER.warning("Archivo PDF no encontrado en disco: '%s'", self.file_path)
+            self.exists = False
+            self.total_pages = 0
+            self.file_size = 0
+
+    def get_selected_page_count(self) -> int:
+        """Devuelve el número de páginas que efectivamente se compilarán."""
+        if not self.exists or self.total_pages == 0 or not self.included:
+            return 0
+        try:
+            return len(parse_page_ranges(self.page_range, self.total_pages))
+        except ValueError:
+            return 0
+
+    def to_dict(self) -> dict:
+        return {
+            "file_path": Path(self.file_path).as_posix(),
+            "page_range": self.page_range,
+            "bookmark_title": self.bookmark_title,
+            "included": self.included,
+            "generate_bookmarks": self.generate_bookmarks
+        }
+
+    @classmethod
+    def from_raw(cls, raw_data, base_dir: Optional[Path] = None) -> "DocumentItem":
+        if isinstance(raw_data, str):
+            raw_path = raw_data
+            page_range = "all"
+            bookmark = Path(raw_data).stem
+            included = True
+            generate_bookmarks = True
+        elif isinstance(raw_data, dict):
+            raw_path = raw_data.get("file_path", "")
+            page_range = raw_data.get("page_range", "all")
+            bookmark = raw_data.get("bookmark_title", Path(raw_path).stem)
+            included = raw_data.get("included", True)
+            generate_bookmarks = raw_data.get("generate_bookmarks", True)
+        else:
+            raise ValueError("Formato de entrada de documento no reconocido en JSON.")
+
+        p = Path(raw_path)
+        if not p.is_absolute() and base_dir is not None:
+            candidate = (base_dir / p).resolve()
+            if candidate.exists():
+                p = candidate
+
+        return cls(
+            file_path=str(p),
+            page_range=page_range,
+            bookmark_title=bookmark,
+            included=included,
+            generate_bookmarks=generate_bookmarks
+        )
+
+
+class ProjectConfig:
+    """
+    Gestiona la estructura de documentos CTE, la persistencia JSON y las
+    operaciones CRUD sobre las secciones y archivos del proyecto.
+    """
+    DEFAULT_SECTIONS = [
+        "memoria",
+        "planos",
+        "pliego",
+        "mediciones",
+        "presupuesto",
+        "adjuntos"
+    ]
+
+    def __init__(self):
+        self.project_name: str = "Proyecto_Arquitectura_CTE"
+        self.config_file_path: Optional[Path] = None
+        self.documentos: Dict[str, List[DocumentItem]] = {
+            sec: [] for sec in self.DEFAULT_SECTIONS
+        }
+        self.add_section_cover_bookmarks: bool = True
+        self.add_file_bookmarks: bool = True
+        self.add_imported_bookmarks: bool = True
+
+    def reset_to_default(self) -> None:
+        self.project_name = "Proyecto_Arquitectura_CTE"
+        self.config_file_path = None
+        self.documentos = {sec: [] for sec in self.DEFAULT_SECTIONS}
+        self.add_section_cover_bookmarks = True
+        self.add_file_bookmarks = True
+        self.add_imported_bookmarks = True
+
+    def get_sections(self) -> List[str]:
+        return list(self.documentos.keys())
+
+    def add_section(self, section_name: str) -> bool:
+        key = section_name.strip().lower()
+        if not key or key in self.documentos:
+            return False
+        self.documentos[key] = []
+        return True
+
+    def rename_section(self, old_name: str, new_name: str) -> bool:
+        new_key = new_name.strip().lower()
+        if old_name not in self.documentos or not new_key or new_key in self.documentos:
+            return False
+        new_dict: Dict[str, List[DocumentItem]] = {}
+        for k, v in self.documentos.items():
+            new_dict[new_key if k == old_name else k] = v
+        self.documentos = new_dict
+        return True
+
+    def remove_section(self, section_name: str) -> bool:
+        if section_name in self.documentos and len(self.documentos) > 1:
+            del self.documentos[section_name]
+            return True
+        return False
+
+    def add_document(self, section: str, file_path: str, page_range: str = "all") -> DocumentItem:
+        if section not in self.documentos:
+            self.documentos[section] = []
+        item = DocumentItem(file_path=file_path, page_range=page_range)
+        self.documentos[section].append(item)
+        return item
+
+    def duplicate_document(self, section: str, index: int) -> Optional[DocumentItem]:
+        if section in self.documentos and 0 <= index < len(self.documentos[section]):
+            original = self.documentos[section][index]
+            cloned = copy.deepcopy(original)
+            cloned.bookmark_title = f"{original.bookmark_title} (Copia)"
+            self.documentos[section].insert(index + 1, cloned)
+            return cloned
+        return None
+
+    def move_document_to_section(self, src_section: str, index: int, dst_section: str) -> bool:
+        if (
+            src_section in self.documentos
+            and dst_section in self.documentos
+            and src_section != dst_section
+            and 0 <= index < len(self.documentos[src_section])
+        ):
+            item = self.documentos[src_section].pop(index)
+            self.documentos[dst_section].append(item)
+            return True
+        return False
+
+    def copy_document_to_section(self, src_section: str, index: int, dst_section: str) -> bool:
+        if (
+            src_section in self.documentos
+            and dst_section in self.documentos
+            and 0 <= index < len(self.documentos[src_section])
+        ):
+            cloned = copy.deepcopy(self.documentos[src_section][index])
+            self.documentos[dst_section].append(cloned)
+            return True
+        return False
+
+    def reorder_document(self, section: str, old_index: int, new_index: int) -> bool:
+        items = self.documentos.get(section)
+        if items and 0 <= old_index < len(items) and 0 <= new_index < len(items):
+            item = items.pop(old_index)
+            items.insert(new_index, item)
+            return True
+        return False
+
+    def remove_document(self, section: str, index: int) -> bool:
+        items = self.documentos.get(section)
+        if items and 0 <= index < len(items):
+            items.pop(index)
+            return True
+        return False
+
+    def to_json_dict(self) -> dict:
+        return {
+            "proyecto": self.project_name,
+            "opciones": {
+                "marcadores_seccion": self.add_section_cover_bookmarks,
+                "marcadores_archivo": self.add_file_bookmarks,
+                "marcadores_importados": self.add_imported_bookmarks
+            },
+            "documentos": {
+                sec: [item.to_dict() for item in items]
+                for sec, items in self.documentos.items()
+            }
+        }
+
+    def save_to_file(self, path: str) -> None:
+        target = Path(path)
+        LOGGER.info("Guardando configuración JSON en: %s", target)
+        with target.open("w", encoding="utf-8") as f:
+            json.dump(self.to_json_dict(), f, indent=4, ensure_ascii=False)
+        self.config_file_path = target
+
+    def load_from_file(self, path: str) -> None:
+        target = Path(path)
+        LOGGER.info("Cargando configuración JSON desde: %s", target)
+        with target.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        if not isinstance(data, dict) or "documentos" not in data:
+            raise ValueError("El archivo JSON no contiene la clave raíz 'documentos'.")
+
+        raw_docs = data["documentos"]
+        if not isinstance(raw_docs, dict) or not raw_docs:
+            raise ValueError("La estructura 'documentos' debe ser un objeto JSON con al menos una sección.")
+
+        base_dir = target.parent
+        loaded_docs: Dict[str, List[DocumentItem]] = {}
+
+        for section_key, items_list in raw_docs.items():
+            if not isinstance(items_list, list):
+                raise ValueError(f"La sección '{section_key}' debe contener una lista de documentos.")
+            loaded_docs[section_key] = [
+                DocumentItem.from_raw(entry, base_dir=base_dir)
+                for entry in items_list
+            ]
+
+        self.documentos = loaded_docs
+        self.project_name = data.get("proyecto", target.stem)
+        opts = data.get("opciones", {})
+        self.add_section_cover_bookmarks = opts.get("marcadores_seccion", True)
+        self.add_file_bookmarks = opts.get("marcadores_archivo", True)
+        self.add_imported_bookmarks = opts.get("marcadores_importados", True)
+        self.config_file_path = target
+        LOGGER.info("Configuración cargada correctamente (%d secciones).", len(self.documentos))
+
+    def get_summary_stats(self) -> Tuple[int, int, int, int]:
+        """Devuelve (archivos_incluidos, total_paginas_compilar, archivos_con_error, archivos_excluidos)."""
+        active_files = 0
+        total_pages = 0
+        errors = 0
+        excluded_files = 0
+        for items in self.documentos.values():
+            for item in items:
+                if not item.exists:
+                    errors += 1
+                elif not item.included:
+                    excluded_files += 1
+                else:
+                    active_files += 1
+                    total_pages += item.get_selected_page_count()
+        return active_files, total_pages, errors, excluded_files
+
+
+# ==============================================================================
+# 3. MOTOR DE COMPILACIÓN PDF EN SEGUNDO PLANO (pypdf + QThread)
+# ==============================================================================
+
+class PDFCompilerWorker(QThread):
+    """
+    Hilo dedicado para unir los PDFs y construir el índice jerárquico de marcadores
+    con pypdf, soportando:
+      - Marcadores por capítulo CTE.
+      - Marcadores por documento (activables/desactivables por archivo).
+      - Conservación y reasignación de marcadores importados de cada PDF origen.
+      - Promoción automática de marcadores anidados al ancestro jerárquico superior
+        cuando un documento no genera marcador propio.
+    """
+    progress_updated = Signal(int, str)
+    compilation_finished = Signal(bool, str, int)
+
+    def __init__(self, config: ProjectConfig, output_path: str):
+        super().__init__()
+        self.config = copy.deepcopy(config)
+        self.output_path = output_path
+
+    def _extract_outline_tree(self, reader: PdfReader) -> List[Dict[str, Any]]:
+        """
+        Extrae el árbol de marcadores (outline) de un PdfReader como lista de nodos:
+        {"title": str, "page_0based": int, "children": [...]}
+        """
+        raw_outline = reader.outline
+        if not raw_outline:
+            return []
+
+        def _page_index_from_dest(item: Any) -> Optional[int]:
+            if isinstance(item, Destination):
+                try:
+                    idx = reader.get_destination_page_number(item)
+                    return idx if idx is not None and idx >= 0 else None
+                except Exception:
+                    return None
+            return None
+
+        def _walk(entries: list) -> List[Dict[str, Any]]:
+            nodes: List[Dict[str, Any]] = []
+            last_node: Optional[Dict[str, Any]] = None
+
+            for entry in entries:
+                if isinstance(entry, list):
+                    child_nodes = _walk(entry)
+                    if last_node is not None:
+                        last_node["children"].extend(child_nodes)
+                    else:
+                        nodes.extend(child_nodes)
+                elif isinstance(entry, Destination):
+                    page_idx = _page_index_from_dest(entry)
+                    title = str(entry.title or "").strip() or "Marcador"
+                    node = {
+                        "title": title,
+                        "page_0based": page_idx,
+                        "children": []
+                    }
+                    nodes.append(node)
+                    last_node = node
+
+            return nodes
+
+        return _walk(raw_outline)
+
+    def _add_imported_nodes(
+        self,
+        writer: PdfWriter,
+        nodes: List[Dict[str, Any]],
+        page_map: Dict[int, int],
+        parent_outline: Any
+    ) -> None:
+        """
+        Añade los marcadores importados cuyas páginas de origen están incluidas
+        en page_map (src_page_0based -> compiled_page_0based).
+        Si un nodo padre no tiene página incluida en page_map, sus hijos válidos
+        se promueven directamente al parent_outline actual.
+        """
+        for node in nodes:
+            src_p = node.get("page_0based")
+            title = node.get("title", "Marcador")
+            children = node.get("children", [])
+
+            if src_p is not None and src_p in page_map:
+                target_p = page_map[src_p]
+                created_node = writer.add_outline_item(
+                    title=title,
+                    page_number=target_p,
+                    parent=parent_outline
+                )
+                if children:
+                    self._add_imported_nodes(writer, children, page_map, created_node)
+            else:
+                if children:
+                    self._add_imported_nodes(writer, children, page_map, parent_outline)
+
+    def run(self):
+        LOGGER.info("Inicio de compilación PDF (pypdf) -> '%s'", self.output_path)
+        writer = PdfWriter()
+        current_page_0based = 0
+        section_outlines: Dict[str, Any] = {}
+
+        tasks: List[Tuple[str, DocumentItem]] = []
+        for sec, items in self.config.documentos.items():
+            for item in items:
+                if item.included:
+                    tasks.append((sec, item))
+
+        if not tasks:
+            LOGGER.warning("Compilación abortada: no hay documentos activos.")
+            self.compilation_finished.emit(False, "No hay documentos activos para compilar.", 0)
+            return
+
+        total_steps = len(tasks)
+
+        try:
+            for idx, (section, item) in enumerate(tasks, start=1):
+                file_name = Path(item.file_path).name
+                LOGGER.debug(
+                    "Paso %d/%d | Sección='%s' | Archivo='%s' | Rango='%s' | GenBM=%s",
+                    idx, total_steps, section, item.file_path, item.page_range, item.generate_bookmarks
+                )
+                self.progress_updated.emit(
+                    int(((idx - 1) / total_steps) * 100),
+                    f"Procesando [{section.upper()}]: {file_name}..."
+                )
+
+                if not Path(item.file_path).is_file():
+                    raise FileNotFoundError(f"Archivo no encontrado:\n{item.file_path}")
+
+                reader = PdfReader(item.file_path)
+                if reader.is_encrypted:
+                    try:
+                        reader.decrypt("")
+                    except Exception as dec_exc:
+                        raise ValueError(
+                            f"El archivo '{file_name}' está cifrado y no se puede leer:\n{dec_exc}"
+                        )
+
+                max_p = len(reader.pages)
+                if max_p == 0:
+                    LOGGER.warning("Archivo vacío omitido: '%s'", item.file_path)
+                    continue
+
+                page_indices = parse_page_ranges(item.page_range, max_p)
+                if not page_indices:
+                    continue
+
+                doc_start_page_0based = current_page_0based
+                page_map: Dict[int, int] = {}
+
+                for p_idx in page_indices:
+                    writer.add_page(reader.pages[p_idx])
+                    if p_idx not in page_map:
+                        page_map[p_idx] = current_page_0based
+                    current_page_0based += 1
+
+                sec_outline = None
+                if self.config.add_section_cover_bookmarks:
+                    if section not in section_outlines:
+                        section_outlines[section] = writer.add_outline_item(
+                            title=section.upper(),
+                            page_number=doc_start_page_0based
+                        )
+                    sec_outline = section_outlines[section]
+
+                doc_creates_own_bookmark = (
+                    self.config.add_file_bookmarks and item.generate_bookmarks
+                )
+
+                if doc_creates_own_bookmark:
+                    title = item.bookmark_title.strip() or Path(item.file_path).stem
+                    effective_parent = writer.add_outline_item(
+                        title=title,
+                        page_number=doc_start_page_0based,
+                        parent=sec_outline
+                    )
+                else:
+                    effective_parent = sec_outline
+                    LOGGER.debug(
+                        "Documento '%s' sin marcador propio: marcadores hijos ascienden al nivel superior.",
+                        file_name
+                    )
+
+                if self.config.add_imported_bookmarks:
+                    imported_nodes = self._extract_outline_tree(reader)
+                    if imported_nodes:
+                        self._add_imported_nodes(
+                            writer=writer,
+                            nodes=imported_nodes,
+                            page_map=page_map,
+                            parent_outline=effective_parent
+                        )
+
+            total_compiled_pages = len(writer.pages)
+            if total_compiled_pages == 0:
+                raise ValueError("El PDF resultante tiene 0 páginas. Revise los rangos seleccionados.")
+
+            self.progress_updated.emit(95, "Escribiendo metadatos y guardando PDF...")
+            writer.add_metadata({
+                "/Title": self.config.project_name,
+                "/Creator": "APC - Architecture Project Compiler (pypdf)",
+                "/Producer": "pypdf / PySide6"
+            })
+
+            with open(self.output_path, "wb") as out_f:
+                writer.write(out_f)
+
+            writer.close()
+
+            LOGGER.info(
+                "Compilación completada con éxito: %d páginas en '%s'",
+                total_compiled_pages,
+                self.output_path
+            )
+            self.progress_updated.emit(100, "Compilación completada.")
+            self.compilation_finished.emit(True, self.output_path, total_compiled_pages)
+
+        except Exception as exc:
+            LOGGER.error("Error durante la compilación PDF:\n%s", traceback.format_exc())
+            try:
+                writer.close()
+            except Exception:
+                pass
+            self.compilation_finished.emit(False, str(exc), 0)
+
+
+# ==============================================================================
+# 4. WIDGETS PERSONALIZADOS (DRAG & DROP Y TARJETAS DE DOCUMENTOS)
+# ==============================================================================
+
+class DocumentStackWidget(QListWidget):
+    """
+    Lista visual interactiva (Stack) para los documentos de una sección.
+    Soporta arrastrar y soltar archivos externos y reordenación interna segura.
+    """
+    external_files_dropped = Signal(list)
+    reordered_rows = Signal(int, int)
+    context_menu_requested = Signal(QPoint)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSpacing(6)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self.context_menu_requested.emit)
+        self._drag_source_row: Optional[int] = None
+
+    def startDrag(self, supportedActions):
+        self._drag_source_row = self.currentRow()
+        super().startDrag(supportedActions)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() or event.source() is self:
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls() or event.source() is self:
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if event.mimeData().hasUrls():
+            paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+            if paths:
+                self.external_files_dropped.emit(paths)
+            event.acceptProposedAction()
+        elif event.source() is self and self._drag_source_row is not None:
+            target_item = self.itemAt(event.position().toPoint())
+            target_row = self.row(target_item) if target_item else self.count() - 1
+            src_row = self._drag_source_row
+            self._drag_source_row = None
+            if 0 <= src_row < self.count() and 0 <= target_row < self.count() and src_row != target_row:
+                event.setDropAction(Qt.DropAction.IgnoreAction)
+                event.accept()
+                self.reordered_rows.emit(src_row, target_row)
+            else:
+                event.ignore()
+        else:
+            super().dropEvent(event)
+
+
+class SectionTreeWidget(QTreeWidget):
+    """Árbol lateral de estructura CTE con soporte para soltar archivos."""
+    files_dropped_on_section = Signal(str, list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setHeaderHidden(True)
+        self.setRootIsDecorated(False)
+        self.setIndentation(8)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            item = self.itemAt(event.position().toPoint())
+            if item:
+                self.setCurrentItem(item)
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if event.mimeData().hasUrls():
+            item = self.itemAt(event.position().toPoint())
+            section = item.data(0, Qt.ItemDataRole.UserRole) if item else None
+            paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+            if paths:
+                self.files_dropped_on_section.emit(section or "", paths)
+            event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
+
+
+class DocumentCardWidget(QFrame):
+    """
+    Tarjeta visual para un archivo PDF dentro del stack de compilación.
+    Muestra marcas visibles de:
+      - Inclusión vs exclusión temporal de la compilación.
+      - Generación de marcador propio del documento (ON / OFF).
+    """
+    range_edited = Signal(int, str)
+    inclusion_toggled = Signal(int, bool)
+    bookmark_toggled = Signal(int, bool)
+
+    def __init__(self, index: int, doc_item: DocumentItem, parent=None):
+        super().__init__(parent)
+        self.index = index
+        self.doc_item = doc_item
+        self.setObjectName("DocCardExcluded" if not self.doc_item.included else "DocCard")
+        self._build_ui()
+
+    def _build_ui(self):
+        main_layout = QHBoxLayout(self)
+        main_layout.setContentsMargins(12, 10, 12, 10)
+        main_layout.setSpacing(12)
+
+        lbl_order = QLabel(f"#{self.index + 1:02d}")
+        lbl_order.setObjectName("OrderBadgeMuted" if not self.doc_item.included else "OrderBadge")
+        lbl_order.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_order.setFixedSize(36, 36)
+        main_layout.addWidget(lbl_order)
+
+        self.chk_include = QCheckBox()
+        self.chk_include.setChecked(self.doc_item.included)
+        self.chk_include.setToolTip("Marcar para incluir en la compilación final; desmarcar para excluir temporalmente")
+        self.chk_include.toggled.connect(lambda checked: self.inclusion_toggled.emit(self.index, checked))
+        main_layout.addWidget(self.chk_include)
+
+        info_layout = QVBoxLayout()
+        info_layout.setSpacing(4)
+
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+
+        lbl_title = QLabel(self.doc_item.bookmark_title)
+        lbl_title.setObjectName("CardTitleMuted" if not self.doc_item.included else "CardTitle")
+        title_row.addWidget(lbl_title)
+
+        if not self.doc_item.included:
+            lbl_excl = QLabel("⏸ EXCLUIDO DE COMPILACIÓN")
+            lbl_excl.setObjectName("ExcludedBadge")
+            title_row.addWidget(lbl_excl)
+        else:
+            lbl_incl = QLabel("✓ EN COMPILACIÓN")
+            lbl_incl.setObjectName("IncludedBadge")
+            title_row.addWidget(lbl_incl)
+
+        if self.doc_item.generate_bookmarks:
+            lbl_bm = QLabel("🔖 MARCADOR ACTIVO")
+            lbl_bm.setObjectName("BookmarkOnBadge")
+        else:
+            lbl_bm = QLabel("🔖 SIN MARCADOR (HIJOS SUBEN)")
+            lbl_bm.setObjectName("BookmarkOffBadge")
+        title_row.addWidget(lbl_bm)
+
+        if not self.doc_item.exists:
+            lbl_err = QLabel("⚠ ARCHIVO NO ENCONTRADO")
+            lbl_err.setObjectName("ErrorBadge")
+            title_row.addWidget(lbl_err)
+
+        title_row.addStretch()
+        info_layout.addLayout(title_row)
+
+        lbl_path = QLabel(self.doc_item.file_path)
+        lbl_path.setObjectName("CardSubtitle")
+        lbl_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        info_layout.addWidget(lbl_path)
+
+        sel_pages = self.doc_item.get_selected_page_count()
+        meta_text = (
+            f"Páginas totales: {self.doc_item.total_pages}  •  "
+            f"A compilar: {sel_pages} pág.  •  "
+            f"Tamaño: {format_size(self.doc_item.file_size)}"
+        )
+        lbl_meta = QLabel(meta_text)
+        lbl_meta.setObjectName("CardMeta")
+        info_layout.addWidget(lbl_meta)
+
+        main_layout.addLayout(info_layout, stretch=1)
+
+        bm_box = QVBoxLayout()
+        bm_box.setSpacing(2)
+        lbl_b = QLabel("Marcador doc:")
+        lbl_b.setObjectName("CardMeta")
+        self.chk_bm = QCheckBox("Generar")
+        self.chk_bm.setChecked(self.doc_item.generate_bookmarks)
+        self.chk_bm.setToolTip(
+            "Si está desactivado, este documento no crea marcador propio y sus marcadores anidados suben al nivel superior"
+        )
+        self.chk_bm.toggled.connect(lambda checked: self.bookmark_toggled.emit(self.index, checked))
+        bm_box.addWidget(lbl_b)
+        bm_box.addWidget(self.chk_bm)
+        main_layout.addLayout(bm_box)
+
+        range_box = QVBoxLayout()
+        range_box.setSpacing(2)
+        lbl_r = QLabel("Rango de páginas:")
+        lbl_r.setObjectName("CardMeta")
+
+        self.edit_range = QLineEdit(self.doc_item.page_range)
+        self.edit_range.setFixedWidth(130)
+        self.edit_range.setPlaceholderText("ej: 1-3, 5, 8-10")
+        self.edit_range.setToolTip(
+            "Especifique 'all' para todas, o rangos separados por comas (ej. '1-4, 7, 10-12')"
+        )
+        self.edit_range.editingFinished.connect(self._on_range_commit)
+
+        range_box.addWidget(lbl_r)
+        range_box.addWidget(self.edit_range)
+        main_layout.addLayout(range_box)
+
+    def _on_range_commit(self):
+        new_val = self.edit_range.text().strip()
+        if new_val != self.doc_item.page_range:
+            self.range_edited.emit(self.index, new_val)
+
+
+class PreviewDialog(QDialog):
+    """Inspector rápido de páginas, marcadores y texto extraído con pypdf antes de compilar."""
+
+    def __init__(self, doc_item: DocumentItem, parent=None):
+        super().__init__(parent)
+        self.doc_item = doc_item
+        self.setWindowTitle(f"Inspección de PDF - {Path(doc_item.file_path).name}")
+        self.resize(700, 620)
+
+        layout = QVBoxLayout(self)
+
+        nav = QHBoxLayout()
+        self.btn_prev = QPushButton("◀ Anterior")
+        self.btn_next = QPushButton("Siguiente ▶")
+        self.spin_page = QSpinBox()
+        self.spin_page.setRange(1, max(1, doc_item.total_pages))
+        self.lbl_total = QLabel(f"de {doc_item.total_pages} páginas  |  Rango activo: [{doc_item.page_range}]")
+
+        nav.addWidget(self.btn_prev)
+        nav.addWidget(QLabel("Página:"))
+        nav.addWidget(self.spin_page)
+        nav.addWidget(self.lbl_total)
+        nav.addStretch()
+        layout.addLayout(nav)
+
+        self.txt_preview = QTextEdit()
+        self.txt_preview.setReadOnly(True)
+        self.txt_preview.setStyleSheet(
+            "background-color: #14161b; color: #e2e8f0; border: 1px solid #333; padding: 10px;"
+        )
+        layout.addWidget(self.txt_preview, stretch=1)
+
+        self.btn_prev.clicked.connect(lambda: self.spin_page.setValue(self.spin_page.value() - 1))
+        self.btn_next.clicked.connect(lambda: self.spin_page.setValue(self.spin_page.value() + 1))
+        self.spin_page.valueChanged.connect(self._load_page_info)
+
+        self._load_page_info(1)
+
+    def _load_page_info(self, page_num: int):
+        if not self.doc_item.exists or self.doc_item.total_pages == 0:
+            self.txt_preview.setPlainText("No se puede leer el archivo.")
+            return
+        try:
+            reader = PdfReader(self.doc_item.file_path)
+            page = reader.pages[page_num - 1]
+            mediabox = page.mediabox
+            width_mm = float(mediabox.width) * 25.4 / 72.0
+            height_mm = float(mediabox.height) * 25.4 / 72.0
+            text = page.extract_text() or "(Página sin texto extraíble o basada en imágenes/planos)"
+            header = (
+                f"Página {page_num} / {len(reader.pages)}  |  "
+                f"Formato aproximado: {width_mm:.1f} x {height_mm:.1f} mm\n"
+                f"{'=' * 64}\n\n"
+            )
+            self.txt_preview.setPlainText(header + text)
+        except Exception as e:
+            LOGGER.error("Error inspeccionando '%s' pág %d: %s", self.doc_item.file_path, page_num, e)
+            self.txt_preview.setPlainText(f"Error al inspeccionar página: {e}")
+
+
+# ==============================================================================
+# 5. VENTANA PRINCIPAL DASHBOARD (APCMainWindow)
+# ==============================================================================
+
+DARK_DASHBOARD_QSS = """
+QMainWindow, QDialog {
+    background-color: #16181d;
+    color: #e2e8f0;
+    font-family: "Segoe UI", "Inter", "Roboto", sans-serif;
+    font-size: 13px;
+}
+QToolBar {
+    background-color: #1e2128;
+    border-bottom: 1px solid #2d323e;
+    spacing: 8px;
+    padding: 6px 12px;
+}
+QToolBar QToolButton {
+    background-color: #262a34;
+    color: #e2e8f0;
+    border: 1px solid #353b48;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-weight: 500;
+}
+QToolBar QToolButton:hover {
+    background-color: #323846;
+    border-color: #4f8ff7;
+}
+QFrame#KpiCard {
+    background-color: #1e2128;
+    border: 1px solid #2d323e;
+    border-radius: 8px;
+    padding: 8px 14px;
+}
+QLabel#KpiTitle {
+    color: #94a3b8;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+}
+QLabel#KpiValue {
+    color: #f8fafc;
+    font-size: 18px;
+    font-weight: 700;
+}
+QTreeWidget {
+    background-color: #1b1e24;
+    border: 1px solid #2d323e;
+    border-radius: 8px;
+    padding: 6px;
+    outline: none;
+}
+QTreeWidget::item {
+    padding: 10px 8px;
+    border-radius: 6px;
+    margin-bottom: 3px;
+    color: #cbd5e1;
+}
+QTreeWidget::item:hover {
+    background-color: #262b35;
+}
+QTreeWidget::item:selected {
+    background-color: #2563eb;
+    color: #ffffff;
+    font-weight: 600;
+}
+QListWidget {
+    background-color: #1b1e24;
+    border: 1px dashed #3b4252;
+    border-radius: 8px;
+    padding: 10px;
+    outline: none;
+}
+QListWidget::item {
+    background: transparent;
+    border: none;
+}
+QListWidget::item:selected QFrame#DocCard, QListWidget::item:selected QFrame#DocCardExcluded {
+    border: 1px solid #3b82f6;
+}
+QFrame#DocCard {
+    background-color: #222630;
+    border: 1px solid #313746;
+    border-radius: 8px;
+}
+QFrame#DocCard:hover {
+    border-color: #4b5563;
+}
+QFrame#DocCardExcluded {
+    background-color: #1a1c22;
+    border: 1px dashed #52525b;
+    border-radius: 8px;
+}
+QLabel#OrderBadge {
+    background-color: #2d3545;
+    color: #60a5fa;
+    border-radius: 6px;
+    font-weight: 700;
+    font-size: 13px;
+}
+QLabel#OrderBadgeMuted {
+    background-color: #27272a;
+    color: #71717a;
+    border-radius: 6px;
+    font-weight: 700;
+    font-size: 13px;
+}
+QLabel#CardTitle {
+    color: #f1f5f9;
+    font-size: 14px;
+    font-weight: 600;
+}
+QLabel#CardTitleMuted {
+    color: #71717a;
+    font-size: 14px;
+    font-weight: 600;
+}
+QLabel#CardSubtitle {
+    color: #94a3b8;
+    font-size: 11px;
+}
+QLabel#CardMeta {
+    color: #64748b;
+    font-size: 11px;
+}
+QLabel#IncludedBadge {
+    background-color: #064e3b;
+    color: #6ee7b7;
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+QLabel#ExcludedBadge {
+    background-color: #78350f;
+    color: #fde68a;
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+QLabel#BookmarkOnBadge {
+    background-color: #1e3a8a;
+    color: #93c5fd;
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+QLabel#BookmarkOffBadge {
+    background-color: #312e81;
+    color: #c4b5fd;
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+QLabel#ErrorBadge {
+    background-color: #7f1d1d;
+    color: #fca5a5;
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+QLineEdit {
+    background-color: #14161b;
+    color: #f8fafc;
+    border: 1px solid #374151;
+    border-radius: 5px;
+    padding: 4px 8px;
+}
+QLineEdit:focus {
+    border-color: #3b82f6;
+}
+QPushButton {
+    background-color: #262a34;
+    color: #e2e8f0;
+    border: 1px solid #374151;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-weight: 500;
+}
+QPushButton:hover {
+    background-color: #323846;
+}
+QPushButton#PrimaryBtn {
+    background-color: #2563eb;
+    color: #ffffff;
+    border: none;
+    font-weight: 600;
+    padding: 8px 18px;
+}
+QPushButton#PrimaryBtn:hover {
+    background-color: #1d4ed8;
+}
+QPushButton#SuccessBtn {
+    background-color: #059669;
+    color: #ffffff;
+    border: none;
+    font-weight: 700;
+    font-size: 14px;
+    padding: 10px 22px;
+}
+QPushButton#SuccessBtn:hover {
+    background-color: #047857;
+}
+QMenu {
+    background-color: #1e2128;
+    color: #e2e8f0;
+    border: 1px solid #374151;
+    padding: 4px;
+}
+QMenu::item {
+    padding: 6px 24px 6px 12px;
+    border-radius: 4px;
+}
+QMenu::item:selected {
+    background-color: #2563eb;
+    color: #ffffff;
+}
+QStatusBar {
+    background-color: #121418;
+    color: #94a3b8;
+    border-top: 1px solid #262a34;
+}
+"""
+
+
+class APCMainWindow(QMainWindow):
+    def __init__(self, log_path: Path):
+        super().__init__()
+        self.log_path = log_path
+        self.config = ProjectConfig()
+        self.current_section: str = self.config.get_sections()[0]
+        self.worker: Optional[PDFCompilerWorker] = None
+
+        self.setWindowTitle("APC - Compilador de Proyectos de Arquitectura (CTE)")
+        self.resize(1240, 780)
+        self.setAcceptDrops(True)
+
+        self._init_ui()
+        self._refresh_all()
+        LOGGER.info("Ventana principal inicializada correctamente.")
+
+    def _init_ui(self):
+        self._create_toolbar()
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_layout = QVBoxLayout(central)
+        root_layout.setContentsMargins(14, 12, 14, 10)
+        root_layout.setSpacing(12)
+
+        kpi_layout = QHBoxLayout()
+        kpi_layout.setSpacing(12)
+
+        self.kpi_project = self._make_kpi_card("PROYECTO CTE", self.config.project_name)
+        self.kpi_sections = self._make_kpi_card("CAPÍTULOS / SECCIONES", "6")
+        self.kpi_files = self._make_kpi_card("ACTIVOS / EXCLUIDOS", "0 / 0")
+        self.kpi_pages = self._make_kpi_card("PÁGINAS A COMPILAR", "0")
+
+        kpi_layout.addWidget(self.kpi_project, stretch=2)
+        kpi_layout.addWidget(self.kpi_sections, stretch=1)
+        kpi_layout.addWidget(self.kpi_files, stretch=1)
+        kpi_layout.addWidget(self.kpi_pages, stretch=1)
+        root_layout.addLayout(kpi_layout)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(6)
+
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 4, 0)
+        left_layout.setSpacing(8)
+
+        left_header = QHBoxLayout()
+        lbl_sec = QLabel("ESTRUCTURA DOCUMENTAL (CTE)")
+        lbl_sec.setStyleSheet("font-weight: 700; color: #94a3b8; font-size: 12px;")
+        btn_add_sec = QPushButton("+ Capítulo")
+        btn_add_sec.setToolTip("Añadir una nueva sección al árbol del proyecto")
+        btn_add_sec.clicked.connect(self._action_add_section)
+        left_header.addWidget(lbl_sec)
+        left_header.addStretch()
+        left_header.addWidget(btn_add_sec)
+        left_layout.addLayout(left_header)
+
+        self.tree_sections = SectionTreeWidget()
+        self.tree_sections.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree_sections.customContextMenuRequested.connect(self._show_section_context_menu)
+        self.tree_sections.currentItemChanged.connect(self._on_section_selected)
+        self.tree_sections.files_dropped_on_section.connect(self._handle_dropped_paths_on_section)
+        left_layout.addWidget(self.tree_sections)
+
+        splitter.addWidget(left_panel)
+
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(4, 0, 0, 0)
+        right_layout.setSpacing(8)
+
+        stack_header = QHBoxLayout()
+        self.lbl_active_section = QLabel("SECCIÓN: MEMORIA")
+        self.lbl_active_section.setStyleSheet("font-weight: 700; font-size: 15px; color: #60a5fa;")
+
+        self.btn_add_pdf = QPushButton("+ Añadir PDF(s)")
+        self.btn_add_pdf.setObjectName("PrimaryBtn")
+        self.btn_add_pdf.clicked.connect(self._action_add_pdfs)
+
+        self.btn_move_up = QPushButton("▲ Subir")
+        self.btn_move_up.setToolTip("Subir el documento seleccionado en el orden de unión")
+        self.btn_move_up.clicked.connect(lambda: self._move_selected_doc(-1))
+
+        self.btn_move_down = QPushButton("▼ Bajar")
+        self.btn_move_down.setToolTip("Bajar el documento seleccionado en el orden de unión")
+        self.btn_move_down.clicked.connect(lambda: self._move_selected_doc(1))
+
+        stack_header.addWidget(self.lbl_active_section)
+        stack_header.addStretch()
+        stack_header.addWidget(self.btn_move_up)
+        stack_header.addWidget(self.btn_move_down)
+        stack_header.addWidget(self.btn_add_pdf)
+        right_layout.addLayout(stack_header)
+
+        lbl_hint = QLabel(
+            "Arrastre archivos .pdf aquí desde el explorador, reordene arrastrando o use clic derecho para opciones avanzadas."
+        )
+        lbl_hint.setStyleSheet("color: #64748b; font-size: 11px;")
+        right_layout.addWidget(lbl_hint)
+
+        self.list_stack = DocumentStackWidget()
+        self.list_stack.external_files_dropped.connect(
+            lambda paths: self._handle_dropped_paths_on_section(self.current_section, paths)
+        )
+        self.list_stack.reordered_rows.connect(self._on_rows_reordered)
+        self.list_stack.context_menu_requested.connect(self._show_document_context_menu)
+        self.list_stack.itemDoubleClicked.connect(lambda _: self._action_preview_selected())
+        right_layout.addWidget(self.list_stack)
+
+        splitter.addWidget(right_panel)
+        splitter.setSizes([310, 900])
+        root_layout.addWidget(splitter, stretch=1)
+
+        footer_layout = QHBoxLayout()
+        footer_layout.setSpacing(14)
+
+        self.chk_bm_sections = QCheckBox("Marcadores por capítulo CTE")
+        self.chk_bm_sections.setChecked(True)
+        self.chk_bm_sections.toggled.connect(self._on_options_changed)
+
+        self.chk_bm_files = QCheckBox("Marcadores por documento")
+        self.chk_bm_files.setChecked(True)
+        self.chk_bm_files.toggled.connect(self._on_options_changed)
+
+        self.chk_bm_imported = QCheckBox("Mantener marcadores de PDFs importados")
+        self.chk_bm_imported.setChecked(True)
+        self.chk_bm_imported.setToolTip(
+            "Conserva y anida jerárquicamente los marcadores de los PDFs importados"
+        )
+        self.chk_bm_imported.toggled.connect(self._on_options_changed)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setVisible(False)
+        self.progress_bar.setFixedWidth(220)
+        self.progress_bar.setTextVisible(True)
+
+        self.btn_compile = QPushButton("⚙ COMPILAR PROYECTO PDF")
+        self.btn_compile.setObjectName("SuccessBtn")
+        self.btn_compile.clicked.connect(self._action_compile_pdf)
+
+        footer_layout.addWidget(self.chk_bm_sections)
+        footer_layout.addWidget(self.chk_bm_files)
+        footer_layout.addWidget(self.chk_bm_imported)
+        footer_layout.addStretch()
+        footer_layout.addWidget(self.progress_bar)
+        footer_layout.addWidget(self.btn_compile)
+        root_layout.addLayout(footer_layout)
+
+        self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+        self.status_bar.showMessage(f"Listo. Log en: {self.log_path.name}")
+
+    def _create_toolbar(self):
+        tb = QToolBar("Barra Principal")
+        tb.setMovable(False)
+        self.addToolBar(tb)
+
+        act_new = QAction("Nuevo Proyecto", self)
+        act_new.setShortcut(QKeySequence.StandardKey.New)
+        act_new.triggered.connect(self._action_new_project)
+
+        act_open = QAction("Cargar JSON...", self)
+        act_open.setShortcut(QKeySequence.StandardKey.Open)
+        act_open.triggered.connect(self._action_load_json)
+
+        act_save = QAction("Guardar JSON", self)
+        act_save.setShortcut(QKeySequence.StandardKey.Save)
+        act_save.triggered.connect(self._action_save_json)
+
+        act_save_as = QAction("Guardar JSON como...", self)
+        act_save_as.triggered.connect(self._action_save_json_as)
+
+        act_rename_proj = QAction("Nombre Proyecto", self)
+        act_rename_proj.triggered.connect(self._action_rename_project)
+
+        act_verify = QAction("Verificar Archivos", self)
+        act_verify.triggered.connect(self._action_verify_all_files)
+
+        tb.addAction(act_new)
+        tb.addAction(act_open)
+        tb.addAction(act_save)
+        tb.addAction(act_save_as)
+        tb.addSeparator()
+        tb.addAction(act_rename_proj)
+        tb.addAction(act_verify)
+
+    def _make_kpi_card(self, title: str, initial_val: str) -> QFrame:
+        card = QFrame()
+        card.setObjectName("KpiCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(2)
+
+        lbl_t = QLabel(title)
+        lbl_t.setObjectName("KpiTitle")
+        lbl_v = QLabel(initial_val)
+        lbl_v.setObjectName("KpiValue")
+        card.value_label = lbl_v
+
+        lay.addWidget(lbl_t)
+        lay.addWidget(lbl_v)
+        return card
+
+    def _refresh_all(self):
+        self._refresh_tree()
+        self._refresh_stack()
+        self._refresh_kpis()
+        self.chk_bm_sections.setChecked(self.config.add_section_cover_bookmarks)
+        self.chk_bm_files.setChecked(self.config.add_file_bookmarks)
+        self.chk_bm_imported.setChecked(self.config.add_imported_bookmarks)
+
+    def _refresh_kpis(self):
+        active_files, total_pages, errors, excluded_files = self.config.get_summary_stats()
+        self.kpi_project.value_label.setText(self.config.project_name)
+        self.kpi_sections.value_label.setText(str(len(self.config.documentos)))
+        self.kpi_files.value_label.setText(f"{active_files} / {excluded_files}")
+        self.kpi_pages.value_label.setText(str(total_pages))
+
+        if errors > 0:
+            self.status_bar.showMessage(f"Atención: {errors} archivo(s) no localizado(s) en disco.")
+
+    def _refresh_tree(self):
+        self.tree_sections.blockSignals(True)
+        self.tree_sections.clear()
+
+        sections = self.config.get_sections()
+        if self.current_section not in sections and sections:
+            self.current_section = sections[0]
+
+        for sec in sections:
+            items = self.config.documentos[sec]
+            active_cnt = sum(1 for i in items if i.included)
+            excl_cnt = sum(1 for i in items if not i.included)
+            pages_cnt = sum(i.get_selected_page_count() for i in items if i.included)
+
+            excl_label = f" | {excl_cnt} excl" if excl_cnt > 0 else ""
+            tree_item = QTreeWidgetItem(self.tree_sections)
+            tree_item.setText(0, f"📁  {sec.upper()}   ({active_cnt} act{excl_label} | {pages_cnt} pág)")
+            tree_item.setData(0, Qt.ItemDataRole.UserRole, sec)
+
+            if sec == self.current_section:
+                self.tree_sections.setCurrentItem(tree_item)
+
+        self.tree_sections.blockSignals(False)
+
+    def _refresh_stack(self):
+        selected_row = self.list_stack.currentRow()
+        self.list_stack.clear()
+
+        sec = self.current_section
+        self.lbl_active_section.setText(f"CAPÍTULO ACTIVO: {sec.upper()}")
+        items = self.config.documentos.get(sec, [])
+
+        for idx, doc_item in enumerate(items):
+            list_item = QListWidgetItem(self.list_stack)
+            list_item.setData(Qt.ItemDataRole.UserRole, idx)
+
+            card = DocumentCardWidget(idx, doc_item)
+            card.range_edited.connect(self._on_doc_range_edited)
+            card.inclusion_toggled.connect(self._on_doc_inclusion_toggled)
+            card.bookmark_toggled.connect(self._on_doc_bookmark_toggled)
+
+            list_item.setSizeHint(QSize(card.sizeHint().width(), 88))
+            self.list_stack.addItem(list_item)
+            self.list_stack.setItemWidget(list_item, card)
+
+        if 0 <= selected_row < self.list_stack.count():
+            self.list_stack.setCurrentRow(selected_row)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        if event.mimeData().hasUrls():
+            paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+            self._handle_dropped_paths_on_section(self.current_section, paths)
+            event.acceptProposedAction()
+
+    def _handle_dropped_paths_on_section(self, target_section: str, paths: List[str]):
+        if not paths:
+            return
+        section = target_section if target_section in self.config.documentos else self.current_section
+        added_pdfs = 0
+
+        for p in paths:
+            lower = p.lower()
+            if lower.endswith(".json"):
+                self._load_json_path(p)
+                return
+            elif lower.endswith(".pdf"):
+                self.config.add_document(section, p)
+                added_pdfs += 1
+
+        if added_pdfs > 0:
+            LOGGER.info("Añadidos %d PDF(s) por Drag&Drop a '%s'.", added_pdfs, section)
+            self.current_section = section
+            self._refresh_all()
+            self.status_bar.showMessage(f"Añadido(s) {added_pdfs} PDF(s) a '{section.upper()}'.")
+
+    def _on_section_selected(self, current: QTreeWidgetItem, _previous: QTreeWidgetItem):
+        if current:
+            sec = current.data(0, Qt.ItemDataRole.UserRole)
+            if sec and sec != self.current_section:
+                self.current_section = sec
+                self._refresh_stack()
+
+    def _on_rows_reordered(self, old_idx: int, new_idx: int):
+        if self.config.reorder_document(self.current_section, old_idx, new_idx):
+            self._refresh_all()
+            self.list_stack.setCurrentRow(new_idx)
+            self.status_bar.showMessage(f"Orden actualizado en '{self.current_section.upper()}'.")
+
+    def _move_selected_doc(self, delta: int):
+        row = self.list_stack.currentRow()
+        if row < 0:
+            return
+        new_row = row + delta
+        if self.config.reorder_document(self.current_section, row, new_row):
+            self._refresh_all()
+            self.list_stack.setCurrentRow(new_row)
+
+    def _on_doc_range_edited(self, index: int, new_range: str):
+        items = self.config.documentos.get(self.current_section, [])
+        if 0 <= index < len(items):
+            doc_item = items[index]
+            try:
+                if doc_item.exists and doc_item.total_pages > 0:
+                    parse_page_ranges(new_range, doc_item.total_pages)
+                doc_item.page_range = new_range or "all"
+                self._refresh_all()
+                self.status_bar.showMessage(f"Rango actualizado a '{doc_item.page_range}'.")
+            except ValueError as err:
+                LOGGER.warning("Rango inválido '%s' en '%s': %s", new_range, doc_item.file_path, err)
+                QMessageBox.warning(self, "Rango de páginas inválido", str(err))
+                self._refresh_stack()
+
+    def _on_doc_inclusion_toggled(self, index: int, checked: bool):
+        items = self.config.documentos.get(self.current_section, [])
+        if 0 <= index < len(items):
+            items[index].included = checked
+            self._refresh_tree()
+            self._refresh_stack()
+            self._refresh_kpis()
+            estado = "incluido en" if checked else "excluido temporalmente de"
+            self.status_bar.showMessage(f"Documento '{items[index].bookmark_title}' {estado} la compilación.")
+
+    def _on_doc_bookmark_toggled(self, index: int, checked: bool):
+        items = self.config.documentos.get(self.current_section, [])
+        if 0 <= index < len(items):
+            items[index].generate_bookmarks = checked
+            self._refresh_stack()
+            estado = "generará marcador propio" if checked else "NO generará marcador propio (hijos suben)"
+            self.status_bar.showMessage(f"'{items[index].bookmark_title}': {estado}.")
+
+    def _on_options_changed(self):
+        self.config.add_section_cover_bookmarks = self.chk_bm_sections.isChecked()
+        self.config.add_file_bookmarks = self.chk_bm_files.isChecked()
+        self.config.add_imported_bookmarks = self.chk_bm_imported.isChecked()
+
+    def _show_section_context_menu(self, pos: QPoint):
+        item = self.tree_sections.itemAt(pos)
+        menu = QMenu(self)
+
+        act_add_sec = menu.addAction("➕ Nuevo capítulo / sección...")
+        act_add_sec.triggered.connect(self._action_add_section)
+
+        if item:
+            sec = item.data(0, Qt.ItemDataRole.UserRole)
+            menu.addSeparator()
+
+            act_add_pdf = menu.addAction(f"📄 Añadir PDF(s) a '{sec.upper()}'...")
+            act_add_pdf.triggered.connect(lambda: self._action_add_pdfs(sec))
+
+            act_rename = menu.addAction("✏️ Renombrar capítulo...")
+            act_rename.triggered.connect(lambda: self._action_rename_section(sec))
+
+            act_clear = menu.addAction("🧹 Vaciar documentos del capítulo")
+            act_clear.triggered.connect(lambda: self._action_clear_section(sec))
+
+            if len(self.config.documentos) > 1:
+                menu.addSeparator()
+                act_del = menu.addAction("🗑️ Eliminar capítulo")
+                act_del.triggered.connect(lambda: self._action_remove_section(sec))
+
+        menu.exec(self.tree_sections.viewport().mapToGlobal(pos))
+
+    def _show_document_context_menu(self, pos: QPoint):
+        item = self.list_stack.itemAt(pos)
+        menu = QMenu(self)
+
+        act_add = menu.addAction("➕ Añadir archivo(s) PDF aquí...")
+        act_add.triggered.connect(self._action_add_pdfs)
+
+        if not item:
+            menu.exec(self.list_stack.viewport().mapToGlobal(pos))
+            return
+
+        row = self.list_stack.row(item)
+        self.list_stack.setCurrentRow(row)
+        doc_item = self.config.documentos[self.current_section][row]
+
+        menu.addSeparator()
+
+        act_preview = menu.addAction("👁️ Inspeccionar páginas y texto...")
+        act_preview.triggered.connect(self._action_preview_selected)
+
+        act_range = menu.addAction("📑 Editar rango de páginas (ej. 1-3, 5, 8-10)...")
+        act_range.triggered.connect(lambda: self._action_edit_range_dialog(row))
+
+        act_bm = menu.addAction("🔖 Editar título en marcador / índice...")
+        act_bm.triggered.connect(lambda: self._action_edit_bookmark_dialog(row))
+
+        act_gen_bm = menu.addAction(
+            "🔖 Desactivar marcador propio (subir hijos)"
+            if doc_item.generate_bookmarks
+            else "🔖 Activar marcador propio del documento"
+        )
+        act_gen_bm.triggered.connect(
+            lambda: self._on_doc_bookmark_toggled(row, not doc_item.generate_bookmarks)
+        )
+
+        act_dup = menu.addAction("📋 Duplicar en este capítulo (para otro rango)")
+        act_dup.triggered.connect(lambda: self._action_duplicate_doc(row))
+
+        menu.addSeparator()
+
+        move_menu = menu.addMenu("➡️ Mover a capítulo")
+        for target_sec in self.config.get_sections():
+            if target_sec != self.current_section:
+                act_m = move_menu.addAction(target_sec.upper())
+                act_m.triggered.connect(
+                    lambda checked=False, dst=target_sec: self._action_move_doc_section(row, dst)
+                )
+
+        copy_menu = menu.addMenu("📑 Copiar a capítulo")
+        for target_sec in self.config.get_sections():
+            if target_sec != self.current_section:
+                act_c = copy_menu.addAction(target_sec.upper())
+                act_c.triggered.connect(
+                    lambda checked=False, dst=target_sec: self._action_copy_doc_section(row, dst)
+                )
+
+        menu.addSeparator()
+
+        act_up = menu.addAction("▲ Subir posición")
+        act_up.setEnabled(row > 0)
+        act_up.triggered.connect(lambda: self._move_selected_doc(-1))
+
+        act_down = menu.addAction("▼ Bajar posición")
+        act_down.setEnabled(row < len(self.config.documentos[self.current_section]) - 1)
+        act_down.triggered.connect(lambda: self._move_selected_doc(1))
+
+        menu.addSeparator()
+
+        if not doc_item.exists:
+            act_reloc = menu.addAction("🔍 Reubicar archivo perdido...")
+            act_reloc.triggered.connect(lambda: self._action_relocate_file(row))
+
+        act_toggle = menu.addAction(
+            "⏸️ Excluir temporalmente de la compilación"
+            if doc_item.included
+            else "▶️ Incluir de nuevo en la compilación"
+        )
+        act_toggle.triggered.connect(lambda: self._on_doc_inclusion_toggled(row, not doc_item.included))
+
+        act_remove = menu.addAction("🗑️ Eliminar de la lista")
+        act_remove.triggered.connect(lambda: self._action_remove_doc(row))
+
+        menu.exec(self.list_stack.viewport().mapToGlobal(pos))
+
+    def _action_add_section(self):
+        name, ok = QInputDialog.getText(
+            self, "Nuevo Capítulo", "Nombre de la nueva sección (ej. anexos_calculo):"
+        )
+        if ok and name.strip():
+            if self.config.add_section(name):
+                self.current_section = name.strip().lower()
+                self._refresh_all()
+            else:
+                QMessageBox.warning(self, "Aviso", "La sección ya existe o el nombre no es válido.")
+
+    def _action_rename_section(self, old_sec: str):
+        name, ok = QInputDialog.getText(
+            self, "Renombrar Capítulo", f"Nuevo nombre para '{old_sec}':", text=old_sec
+        )
+        if ok and name.strip():
+            if self.config.rename_section(old_sec, name):
+                if self.current_section == old_sec:
+                    self.current_section = name.strip().lower()
+                self._refresh_all()
+            else:
+                QMessageBox.warning(self, "Aviso", "No se pudo renombrar la sección.")
+
+    def _action_clear_section(self, sec: str):
+        if not self.config.documentos.get(sec):
+            return
+        reply = QMessageBox.question(
+            self, "Vaciar Capítulo", f"¿Eliminar todos los documentos de '{sec.upper()}'?"
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.config.documentos[sec].clear()
+            self._refresh_all()
+
+    def _action_remove_section(self, sec: str):
+        reply = QMessageBox.question(
+            self, "Eliminar Capítulo", f"¿Eliminar el capítulo '{sec.upper()}' y su lista de documentos?"
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            if self.config.remove_section(sec):
+                self._refresh_all()
+
+    def _action_add_pdfs(self, target_section: Optional[str] = None):
+        sec = target_section or self.current_section
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            f"Seleccionar archivos PDF para {sec.upper()}",
+            "",
+            "Archivos PDF (*.pdf)"
+        )
+        if files:
+            for f in files:
+                self.config.add_document(sec, f)
+            LOGGER.info("Añadidos %d PDF(s) vía diálogo a '%s'.", len(files), sec)
+            self.current_section = sec
+            self._refresh_all()
+            self.status_bar.showMessage(f"{len(files)} archivo(s) añadidos a '{sec.upper()}'.")
+
+    def _action_duplicate_doc(self, row: int):
+        if self.config.duplicate_document(self.current_section, row):
+            self._refresh_all()
+            self.list_stack.setCurrentRow(row + 1)
+            self.status_bar.showMessage("Documento duplicado. Edite su rango de páginas.")
+
+    def _action_move_doc_section(self, row: int, dst_section: str):
+        if self.config.move_document_to_section(self.current_section, row, dst_section):
+            self._refresh_all()
+            self.status_bar.showMessage(f"Documento movido a '{dst_section.upper()}'.")
+
+    def _action_copy_doc_section(self, row: int, dst_section: str):
+        if self.config.copy_document_to_section(self.current_section, row, dst_section):
+            self._refresh_all()
+            self.status_bar.showMessage(f"Documento copiado a '{dst_section.upper()}'.")
+
+    def _action_remove_doc(self, row: int):
+        if self.config.remove_document(self.current_section, row):
+            self._refresh_all()
+
+    def _action_edit_range_dialog(self, row: int):
+        doc_item = self.config.documentos[self.current_section][row]
+        new_range, ok = QInputDialog.getText(
+            self,
+            "Seleccionar Rango de Páginas",
+            f"Archivo: {Path(doc_item.file_path).name} (Total: {doc_item.total_pages} pág.)\n"
+            "Introduzca 'all' o rangos discontinuos (ej: 1-3, 5, 8-12):",
+            text=doc_item.page_range
+        )
+        if ok:
+            self._on_doc_range_edited(row, new_range.strip())
+
+    def _action_edit_bookmark_dialog(self, row: int):
+        doc_item = self.config.documentos[self.current_section][row]
+        new_bm, ok = QInputDialog.getText(
+            self,
+            "Título de Marcador",
+            "Título que aparecerá en el índice de marcadores del PDF:",
+            text=doc_item.bookmark_title
+        )
+        if ok and new_bm.strip():
+            doc_item.bookmark_title = new_bm.strip()
+            self._refresh_stack()
+
+    def _action_relocate_file(self, row: int):
+        doc_item = self.config.documentos[self.current_section][row]
+        new_path, _ = QFileDialog.getOpenFileName(
+            self, "Localizar archivo PDF", "", "Archivos PDF (*.pdf)"
+        )
+        if new_path:
+            doc_item.file_path = str(Path(new_path))
+            doc_item.refresh_metadata()
+            self._refresh_all()
+
+    def _action_preview_selected(self):
+        row = self.list_stack.currentRow()
+        if row < 0:
+            return
+        doc_item = self.config.documentos[self.current_section][row]
+        if not doc_item.exists:
+            QMessageBox.warning(self, "Error", "El archivo PDF no existe en la ruta especificada.")
+            return
+        dlg = PreviewDialog(doc_item, self)
+        dlg.exec()
+
+    def _action_verify_all_files(self):
+        for items in self.config.documentos.values():
+            for item in items:
+                item.refresh_metadata()
+        self._refresh_all()
+        _, _, errors, _ = self.config.get_summary_stats()
+        if errors == 0:
+            QMessageBox.information(self, "Verificación correcta", "Todos los archivos PDF están accesibles.")
+        else:
+            QMessageBox.warning(
+                self, "Archivos faltantes", f"Se detectaron {errors} archivo(s) no encontrados en disco."
+            )
+
+    def _action_new_project(self):
+        reply = QMessageBox.question(
+            self, "Nuevo Proyecto", "¿Reiniciar la estructura a los valores por defecto del CTE?"
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.config.reset_to_default()
+            self.current_section = self.config.get_sections()[0]
+            self._refresh_all()
+            self.status_bar.showMessage("Nuevo proyecto iniciado.")
+
+    def _action_rename_project(self):
+        name, ok = QInputDialog.getText(
+            self, "Nombre del Proyecto", "Identificador del proyecto:", text=self.config.project_name
+        )
+        if ok and name.strip():
+            self.config.project_name = name.strip()
+            self._refresh_kpis()
+
+    def _action_load_json(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Cargar Configuración JSON", "", "Archivos JSON (*.json)"
+        )
+        if path:
+            self._load_json_path(path)
+
+    def _load_json_path(self, path: str):
+        try:
+            self.config.load_from_file(path)
+            self.current_section = self.config.get_sections()[0]
+            self._refresh_all()
+            self.status_bar.showMessage(f"Configuración cargada: {path}")
+        except Exception as e:
+            LOGGER.error("Error al cargar JSON '%s':\n%s", path, traceback.format_exc())
+            QMessageBox.critical(self, "Error al cargar JSON", f"No se pudo leer la configuración:\n{e}")
+
+    def _action_save_json(self):
+        if self.config.config_file_path:
+            try:
+                self.config.save_to_file(str(self.config.config_file_path))
+                self.status_bar.showMessage(f"Guardado en {self.config.config_file_path}")
+            except Exception as e:
+                LOGGER.error("Error al guardar JSON:\n%s", traceback.format_exc())
+                QMessageBox.critical(self, "Error al guardar", str(e))
+        else:
+            self._action_save_json_as()
+
+    def _action_save_json_as(self):
+        default_name = f"{self.config.project_name}.json"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Guardar Configuración JSON", default_name, "Archivos JSON (*.json)"
+        )
+        if path:
+            try:
+                self.config.save_to_file(path)
+                self.status_bar.showMessage(f"Configuración guardada en {path}")
+            except Exception as e:
+                LOGGER.error("Error al guardar JSON como '%s':\n%s", path, traceback.format_exc())
+                QMessageBox.critical(self, "Error al guardar JSON", str(e))
+
+    def _action_compile_pdf(self):
+        active_files, total_pages, errors, _ = self.config.get_summary_stats()
+        if errors > 0:
+            LOGGER.warning("Compilación bloqueada: %d archivo(s) faltante(s).", errors)
+            QMessageBox.warning(
+                self,
+                "Archivos no encontrados",
+                f"Hay {errors} archivo(s) que no existen en disco. Reubíquelos o elimínelos antes de compilar."
+            )
+            return
+
+        if active_files == 0 or total_pages == 0:
+            LOGGER.warning("Compilación bloqueada: sin páginas activas.")
+            QMessageBox.information(
+                self,
+                "Sin contenido",
+                "Añada al menos un archivo PDF activo (no excluido) con páginas válidas para compilar."
+            )
+            return
+
+        default_pdf = f"{self.config.project_name}_Compilado.pdf"
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Guardar Proyecto Compilado PDF", default_pdf, "Archivo PDF (*.pdf)"
+        )
+        if not out_path:
+            return
+
+        self.btn_compile.setEnabled(False)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+
+        self.worker = PDFCompilerWorker(self.config, out_path)
+        self.worker.progress_updated.connect(self._on_compile_progress)
+        self.worker.compilation_finished.connect(self._on_compile_finished)
+        self.worker.start()
+
+    def _on_compile_progress(self, percent: int, message: str):
+        self.progress_bar.setValue(percent)
+        self.status_bar.showMessage(message)
+
+    def _on_compile_finished(self, success: bool, info: str, page_count: int):
+        self.btn_compile.setEnabled(True)
+        self.progress_bar.setVisible(False)
+
+        if success:
+            self.status_bar.showMessage(f"Compilación exitosa: {info} ({page_count} páginas).")
+            QMessageBox.information(
+                self,
+                "Proyecto Compilado",
+                f"El proyecto se ha compilado correctamente.\n\n"
+                f"Archivo: {info}\n"
+                f"Total páginas: {page_count}"
+            )
+        else:
+            self.status_bar.showMessage(f"Error en la compilación. Revise {self.log_path.name}")
+            QMessageBox.critical(
+                self,
+                "Error de Compilación",
+                f"No se pudo completar la unión de documentos:\n\n{info}\n\nDetalle en: {self.log_path}"
+            )
+
+
+# ==============================================================================
+# 6. PUNTO DE ENTRADA SEGURO (CON MANEJO GLOBAL DE EXCEPCIONES)
+# ==============================================================================
+
+def _install_exception_hook(log_path: Path):
+    def _excepthook(exc_type, exc_value, exc_tb):
+        details = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        LOGGER.critical("Excepción no controlada:\n%s", details)
+        try:
+            if QApplication.instance() is not None:
+                QMessageBox.critical(
+                    None,
+                    "Error no controlado en APC",
+                    f"{details}\n\nRegistro guardado en:\n{log_path}"
+                )
+        except Exception:
+            pass
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _excepthook
+
+
+def main():
+    _install_exception_hook(LOG_PATH)
+
+    try:
+        try:
+            QApplication.setHighDpiScaleFactorRoundingPolicy(
+                Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+            )
+        except Exception as dpi_exc:
+            LOGGER.debug("No se pudo aplicar HighDpiScaleFactorRoundingPolicy: %s", dpi_exc)
+
+        app = QApplication(sys.argv)
+        app.setApplicationName("APC - Architecture Project Compiler")
+        app.setStyleSheet(DARK_DASHBOARD_QSS)
+
+        window = APCMainWindow(log_path=LOG_PATH)
+        window.show()
+
+        if len(sys.argv) > 1 and sys.argv[1].lower().endswith(".json"):
+            window._load_json_path(sys.argv[1])
+
+        exit_code = app.exec()
+        LOGGER.info("Aplicación finalizada con código de salida %d.", exit_code)
+        sys.exit(exit_code)
+
+    except Exception:
+        LOGGER.critical("Fallo crítico durante main():\n%s", traceback.format_exc())
+        raise
+
+
+if __name__ == "__main__":
+    main()
