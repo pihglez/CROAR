@@ -20,7 +20,7 @@ Compilación PyInstaller: pyinstaller --noconfirm --onefile --windowed --name AP
 
 __appname__="Architects Project Compiler"
 __author__ ="Pedro I. Hernández G."
-__version__=""
+__version__="0.1.0"
 __date__   ="25/11/26"
 
 
@@ -91,7 +91,7 @@ from dataclasses import dataclass
 from typing import List, Dict, Optional, Tuple, Any
 
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import Destination
+from pypdf.generic import Destination, NameObject, TextStringObject
 
 from PySide6.QtCore import Qt, QThread, Signal, QSize, QPoint, QUrl
 from PySide6.QtGui import QAction, QKeySequence, QDesktopServices
@@ -207,7 +207,7 @@ class DocumentItem:
             self.file_size = 0
 
     def get_selected_page_count(self) -> int:
-        """Devuelve el número de páginas que efectivamente se compilarán (solo PDF)."""
+        """Devuelve el número de páginas seleccionadas si el archivo es PDF e está incluido."""
         if not is_pdf_file(self.file_path) or not self.exists or self.total_pages == 0 or not self.included:
             return 0
         try:
@@ -450,6 +450,7 @@ class ProjectConfig:
             if src_section == self.ATTACHMENTS_SECTION and not is_pdf_file(item.file_path):
                 return False
             self.documentos[src_section].pop(index)
+            item.refresh_metadata()
             self.documentos[dst_section].append(item)
             if dst_section == self.ATTACHMENTS_SECTION:
                 self.sort_attachments()
@@ -466,6 +467,7 @@ class ProjectConfig:
             if src_section == self.ATTACHMENTS_SECTION and not is_pdf_file(original.file_path):
                 return False
             cloned = copy.deepcopy(original)
+            cloned.refresh_metadata()
             self.documentos[dst_section].append(cloned)
             if dst_section == self.ATTACHMENTS_SECTION:
                 self.sort_attachments()
@@ -547,7 +549,10 @@ class ProjectConfig:
         LOGGER.info("Configuración cargada correctamente (%d secciones).", len(self.documentos))
 
     def get_summary_stats(self) -> Tuple[int, int, int, int]:
-        """Devuelve (archivos_incluidos, total_paginas_compilar, archivos_con_error, archivos_excluidos)."""
+        """
+        Devuelve (archivos_incluidos, total_paginas_compilar, archivos_con_error, archivos_excluidos).
+        Solo los archivos .pdf incluidos fuera de 'adjuntos' suman páginas a la compilación.
+        """
         active_files = 0
         total_pages = 0
         errors = 0
@@ -571,8 +576,8 @@ class ProjectConfig:
 
 class PDFCompilerWorker(QThread):
     """
-    Hilo dedicado para unir los PDFs de compilación y construir el índice
-    jerárquico de marcadores con pypdf.
+    Hilo dedicado para unir los PDFs de compilación, incrustar archivos adjuntos
+    activos (con descripción cuando es posible) y construir el índice jerárquico.
     """
     progress_updated = Signal(int, str)
     compilation_finished = Signal(bool, str, int)
@@ -646,6 +651,34 @@ class PDFCompilerWorker(QThread):
             else:
                 if children:
                     self._add_imported_nodes(writer, children, page_map, parent_outline)
+
+    def _apply_attachment_description(self, writer: PdfWriter, filename: str, description: str) -> None:
+        """Intenta asignar /Desc al archivo embebido correspondiente si la estructura de pypdf lo permite."""
+        desc_clean = (description or "").strip()
+        if not desc_clean:
+            return
+        try:
+            root = writer._root_object
+            names = root.get("/Names")
+            if not names:
+                return
+            names_obj = names.get_object()
+            ef = names_obj.get("/EmbeddedFiles")
+            if not ef:
+                return
+            ef_obj = ef.get_object()
+            arr = ef_obj.get("/Names")
+            if not arr:
+                return
+            arr_obj = arr.get_object()
+            for i in range(0, len(arr_obj) - 1, 2):
+                entry_name = str(arr_obj[i])
+                if entry_name == filename:
+                    filespec = arr_obj[i + 1].get_object()
+                    filespec[NameObject("/Desc")] = TextStringObject(desc_clean)
+                    break
+        except Exception as desc_exc:
+            LOGGER.debug("No se pudo establecer /Desc para adjunto '%s': %s", filename, desc_exc)
 
     def run(self):
         LOGGER.info("Inicio de compilación PDF (pypdf) -> '%s'", self.output_path)
@@ -759,6 +792,7 @@ class PDFCompilerWorker(QThread):
                 try:
                     raw_bytes = adj_path.read_bytes()
                     writer.add_attachment(adj_path.name, raw_bytes)
+                    self._apply_attachment_description(writer, adj_path.name, adj.description)
                 except Exception as att_exc:
                     LOGGER.warning("No se pudo adjuntar '%s' al PDF: %s", adj_path.name, att_exc)
 
