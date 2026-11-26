@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 #-------------------------------------------------------------------------------
-# Name:        
+# Name:        Compilador de pROyectos de ARquitectura
 # Purpose:     
 """
 APC - Architecture Project Compiler (Compilador de Proyectos CTE)
@@ -18,12 +18,13 @@ Compilación PyInstaller: pyinstaller --noconfirm --onefile --windowed --name AP
 # Licence:     MIT
 #-------------------------------------------------------------------------------
 
-__appname__="Architects Project Compiler"
+__appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G."
 __version__="0.1.0"
 __date__   ="25/11/26"
 
 
+import io
 import sys
 import math
 import logging
@@ -35,7 +36,7 @@ from pathlib import Path
 # 0. SISTEMA DE LOGGING (apc.log) - INICIALIZADO ANTES DE LIBRERÍAS EXTERNAS
 # ==============================================================================
 
-LOGGER = logging.getLogger("APC")
+LOGGER = logging.getLogger("CROAR")
 
 
 def get_log_file_path() -> Path:
@@ -48,12 +49,12 @@ def get_log_file_path() -> Path:
     else:
         base_dir = Path(__file__).resolve().parent
 
-    candidate = base_dir / "apc.log"
+    candidate = base_dir / "croar.log"
     try:
         candidate.touch(exist_ok=True)
         return candidate
     except OSError:
-        fallback = Path.home() / "apc.log"
+        fallback = Path.home() / "croar.log"
         fallback.touch(exist_ok=True)
         return fallback
 
@@ -76,7 +77,7 @@ def setup_logging() -> Path:
 
     LOGGER.info("==========================================================")
     LOGGER.info(
-        "Iniciando APC | Python %s | Frozen=%s",
+        "Iniciando CROAR | Python %s | Frozen=%s",
         sys.version.split()[0],
         getattr(sys, "frozen", False)
     )
@@ -94,22 +95,22 @@ from typing import List, Dict, Optional, Tuple, Any
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import Destination, NameObject, TextStringObject
 
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QPoint, QUrl, QRectF
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QPoint, QUrl, QRectF, QMarginsF
 from PySide6.QtGui import (
     QAction, QKeySequence, QDesktopServices, QIcon, QPixmap,
-    QPainter, QPen, QColor, QPainterPath
+    QPainter, QPen, QColor, QPainterPath, QPdfWriter, QPageSize, QPageLayout, QFont
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QTreeWidget, QTreeWidgetItem, QListWidget, QListWidgetItem,
     QLabel, QPushButton, QLineEdit, QFileDialog, QMessageBox, QMenu,
     QInputDialog, QProgressBar, QFrame, QCheckBox, QToolBar, QStatusBar,
-    QAbstractItemView, QDialog, QSpinBox, QTextEdit
+    QAbstractItemView, QDialog, QSpinBox, QTextEdit, QFormLayout, QDialogButtonBox
 )
 
 
 # ==============================================================================
-# 1. UTILIDADES, PARSEO DE RANGOS Y GENERACIÓN DE ICONOS
+# 1. UTILIDADES, PARSEO DE RANGOS, ICONOS Y GENERACIÓN DE PÁGINAS PDF (QT)
 # ==============================================================================
 
 def build_gear_icon(size: int = 20, color_hex: str = "#e2e8f0") -> QIcon:
@@ -219,6 +220,106 @@ def is_pdf_file(path_str: str) -> bool:
     return Path(path_str).suffix.lower() == ".pdf"
 
 
+def _render_qt_pdf_to_reader(
+    width_pt: float,
+    height_pt: float,
+    draw_fn
+) -> PdfReader:
+    """
+    Renderiza una página PDF en memoria con QPdfWriter (dimensiones en puntos PDF: 1 pt = 1/72 in)
+    y devuelve un PdfReader listo para insertar o fusionar con pypdf.
+    """
+    import tempfile
+    buf = io.BytesIO()
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+
+    try:
+        width_mm = float(width_pt) * 25.4 / 72.0
+        height_mm = float(height_pt) * 25.4 / 72.0
+        page_size = QPageSize(QSize(int(round(width_mm)), int(round(height_mm))), QPageSize.Unit.Millimeter)
+
+        writer = QPdfWriter(str(tmp_path))
+        writer.setPageSize(page_size)
+        writer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
+        writer.setResolution(72)
+
+        painter = QPainter(writer)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        draw_fn(painter, float(width_pt), float(height_pt))
+        painter.end()
+
+        data = tmp_path.read_bytes()
+        buf.write(data)
+        buf.seek(0)
+        return PdfReader(buf)
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def build_section_cover_pdf_reader(
+    project_name: str,
+    section_label: str,
+    width_pt: float = 595.28,
+    height_pt: float = 841.89
+) -> PdfReader:
+    """Genera una portada separadora limpia para un capítulo CTE."""
+    def _draw(painter: QPainter, w: float, h: float):
+        painter.setPen(QColor("#1e3a8a"))
+        painter.setBrush(QColor("#1e3a8a"))
+        painter.drawRect(QRectF(54, 120, w - 108, 4))
+
+        f_proj = QFont("Arial", 11)
+        f_proj.setBold(True)
+        painter.setFont(f_proj)
+        painter.setPen(QColor("#475569"))
+        painter.drawText(QRectF(54, 140, w - 108, 28), Qt.AlignmentFlag.AlignLeft, project_name.upper())
+
+        f_tag = QFont("Arial", 10)
+        painter.setFont(f_tag)
+        painter.setPen(QColor("#2563eb"))
+        painter.drawText(QRectF(54, h * 0.34, w - 108, 24), Qt.AlignmentFlag.AlignLeft, "CAPÍTULO / SECCIÓN")
+
+        f_sec = QFont("Arial", 24)
+        f_sec.setBold(True)
+        painter.setFont(f_sec)
+        painter.setPen(QColor("#0f172a"))
+        painter.drawText(
+            QRectF(54, h * 0.38, w - 108, 90),
+            Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap,
+            section_label
+        )
+
+        painter.setPen(QColor("#cbd5e1"))
+        painter.drawLine(54, int(h - 90), int(w - 54), int(h - 90))
+
+    return _render_qt_pdf_to_reader(width_pt, height_pt, _draw)
+
+
+def build_page_number_overlay_reader(
+    page_num: int,
+    total_pages: int,
+    width_pt: float,
+    height_pt: float
+) -> PdfReader:
+    """Genera una capa transparente con la numeración de página en el margen inferior."""
+    def _draw(painter: QPainter, w: float, h: float):
+        f_num = QFont("Arial", 9)
+        painter.setFont(f_num)
+        painter.setPen(QColor("#334155"))
+        label = f"Página {page_num} de {total_pages}"
+        painter.drawText(
+            QRectF(36, h - 34, w - 72, 20),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            label
+        )
+
+    return _render_qt_pdf_to_reader(width_pt, height_pt, _draw)
+
+
 # ==============================================================================
 # 2. CAPA DE DATOS Y CONFIGURACIÓN (ProjectConfig)
 # ==============================================================================
@@ -318,6 +419,60 @@ class DocumentItem:
         )
 
 
+@dataclass
+class PdfMetadataConfig:
+    """Metadatos opcionales del PDF compilado."""
+    title: str = ""
+    author: str = ""
+    subject: str = ""
+    keywords: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "title": self.title,
+            "author": self.author,
+            "subject": self.subject,
+            "keywords": self.keywords,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Optional[dict]) -> "PdfMetadataConfig":
+        if not isinstance(raw, dict):
+            return cls()
+        return cls(
+            title=str(raw.get("title", "") or ""),
+            author=str(raw.get("author", "") or ""),
+            subject=str(raw.get("subject", "") or ""),
+            keywords=str(raw.get("keywords", "") or ""),
+        )
+
+
+@dataclass
+class StructureMigrationPlan:
+    """Resultado de analizar el paso de la estructura actual a una estructura destino."""
+    target_main_sections: List[str]
+    has_differences: bool
+    has_similarities: bool
+    first_target_section: str
+    migrated_main_docs: Dict[str, List[DocumentItem]]
+    changes_summary: List[str]
+
+
+@dataclass
+class LoadedJsonBundle:
+    """Datos validados extraídos de un archivo JSON antes de aplicarse."""
+    config_file_path: Path
+    project_name: str
+    target_main_sections: List[str]
+    add_section_cover_bookmarks: bool
+    add_file_bookmarks: bool
+    add_imported_bookmarks: bool
+    add_section_covers: bool
+    add_page_numbers: bool
+    pdf_metadata: PdfMetadataConfig
+    loaded_attachments: List[DocumentItem]
+
+
 class ProjectConfig:
     """
     Gestiona la estructura de documentos CTE, la persistencia JSON y las
@@ -329,16 +484,18 @@ class ProjectConfig:
         "pliego",
         "mediciones",
         "presupuesto",
+        "planos",
     ]
     ATTACHMENTS_SECTION = "adjuntos"
     DEFAULT_SECTIONS = NATURAL_MAIN_SECTIONS + [ATTACHMENTS_SECTION]
 
     SECTION_LABELS = {
         "memoria": "MEMORIA",
-        "anexos_memoria": "ANEXOS A LA MEMORIA",
+        "anexos_memoria": "ANEJOS A LA MEMORIA",
         "pliego": "PLIEGO",
         "mediciones": "MEDICIONES",
         "presupuesto": "PRESUPUESTO",
+        "planos": "PLANOS",
         "adjuntos": "ADJUNTOS (NO VISABLES)",
     }
 
@@ -351,6 +508,9 @@ class ProjectConfig:
         self.add_section_cover_bookmarks: bool = True
         self.add_file_bookmarks: bool = True
         self.add_imported_bookmarks: bool = True
+        self.add_section_covers: bool = False
+        self.add_page_numbers: bool = False
+        self.pdf_metadata: PdfMetadataConfig = PdfMetadataConfig()
 
     def reset_to_default(self) -> None:
         self.project_name = "Proyecto_Arquitectura_CTE"
@@ -359,6 +519,9 @@ class ProjectConfig:
         self.add_section_cover_bookmarks = True
         self.add_file_bookmarks = True
         self.add_imported_bookmarks = True
+        self.add_section_covers = False
+        self.add_page_numbers = False
+        self.pdf_metadata = PdfMetadataConfig()
 
     def get_section_label(self, section: str) -> str:
         return self.SECTION_LABELS.get(section, section.replace("_", " ").upper())
@@ -414,11 +577,15 @@ class ProjectConfig:
         self._normalize_order()
         return True
 
+    def is_protected_section(self, section_name: str) -> bool:
+        """Indica si una sección es obligatoria en un proyecto básico y de ejecución o es 'adjuntos'."""
+        return section_name == self.ATTACHMENTS_SECTION or section_name in self.NATURAL_MAIN_SECTIONS
+
     def remove_section(self, section_name: str) -> bool:
-        if section_name == self.ATTACHMENTS_SECTION:
+        if self.is_protected_section(section_name):
             return False
         main_secs = self.get_main_sections()
-        if section_name in self.documentos and len(main_secs) > 1:
+        if section_name in self.documentos and len(main_secs) > len(self.NATURAL_MAIN_SECTIONS):
             del self.documentos[section_name]
             self._normalize_order()
             return True
@@ -453,7 +620,8 @@ class ProjectConfig:
         self._rebuild_with_main_order(main)
         return True
 
-    def restore_natural_section_order(self) -> None:
+    def compute_natural_target_sections(self) -> List[str]:
+        """Devuelve la lista de capítulos principales en orden natural CTE (conservando extras)."""
         main = self.get_main_sections()
         ordered: List[str] = []
         for s in self.NATURAL_MAIN_SECTIONS:
@@ -462,7 +630,96 @@ class ProjectConfig:
         for s in main:
             if s not in ordered:
                 ordered.append(s)
-        self._rebuild_with_main_order(ordered)
+        return ordered
+
+    def compute_default_target_sections(self) -> List[str]:
+        """Devuelve la estructura de capítulos por defecto para proyecto básico y de ejecución."""
+        return list(self.NATURAL_MAIN_SECTIONS)
+
+    def plan_structure_migration(self, target_main_sections: List[str]) -> StructureMigrationPlan:
+        """
+        Analiza el cambio desde la estructura actual de capítulos a `target_main_sections`.
+        Los documentos en `adjuntos` nunca se mueven de `adjuntos`.
+        """
+        clean_targets = [
+            s for s in target_main_sections
+            if s and s != self.ATTACHMENTS_SECTION
+        ]
+        if not clean_targets:
+            clean_targets = list(self.NATURAL_MAIN_SECTIONS)
+
+        current_main = self.get_main_sections()
+        has_differences = (current_main != clean_targets)
+        overlapping_sections = [s for s in current_main if s in clean_targets]
+        has_similarities = len(overlapping_sections) > 0
+        first_target = clean_targets[0]
+
+        migrated: Dict[str, List[DocumentItem]] = {sec: [] for sec in clean_targets}
+        changes_summary: List[str] = []
+
+        if not has_similarities:
+            for sec in current_main:
+                items = self.documentos.get(sec, [])
+                if items:
+                    changes_summary.append(
+                        f"{len(items)} documento(s) de '{self.get_section_label(sec)}' "
+                        f"pasarán a '{self.get_section_label(first_target)}'."
+                    )
+                migrated[first_target].extend(copy.deepcopy(items))
+        else:
+            for sec in clean_targets:
+                if sec in self.documentos:
+                    migrated[sec].extend(copy.deepcopy(self.documentos[sec]))
+
+            for sec in current_main:
+                if sec not in clean_targets:
+                    items = self.documentos.get(sec, [])
+                    if items:
+                        changes_summary.append(
+                            f"{len(items)} documento(s) de '{self.get_section_label(sec)}' "
+                            f"pasarán al final de '{self.get_section_label(first_target)}'."
+                        )
+                    migrated[first_target].extend(copy.deepcopy(items))
+
+            removed_secs = [s for s in current_main if s not in clean_targets]
+            added_secs = [s for s in clean_targets if s not in current_main]
+            if removed_secs and not changes_summary:
+                changes_summary.append(
+                    "Se eliminarán los capítulos sin correspondencia: "
+                    + ", ".join(self.get_section_label(s) for s in removed_secs) + "."
+                )
+            if added_secs:
+                changes_summary.append(
+                    "Se incorporarán los capítulos: "
+                    + ", ".join(self.get_section_label(s) for s in added_secs) + "."
+                )
+            if not changes_summary and has_differences:
+                changes_summary.append(
+                    "Cambiará el orden de los capítulos principales; los documentos conservan su agrupación y orden interno."
+                )
+
+        return StructureMigrationPlan(
+            target_main_sections=clean_targets,
+            has_differences=has_differences,
+            has_similarities=has_similarities,
+            first_target_section=first_target,
+            migrated_main_docs=migrated,
+            changes_summary=changes_summary,
+        )
+
+    def apply_structure_migration(self, plan: StructureMigrationPlan) -> None:
+        """Aplica una migración de estructura ya validada, preservando `adjuntos`."""
+        adj_items = copy.deepcopy(self.documentos.get(self.ATTACHMENTS_SECTION, []))
+        new_docs: Dict[str, List[DocumentItem]] = {}
+        for sec in plan.target_main_sections:
+            new_docs[sec] = plan.migrated_main_docs.get(sec, [])
+        new_docs[self.ATTACHMENTS_SECTION] = adj_items
+        self.documentos = new_docs
+        self._normalize_order()
+
+    def restore_natural_section_order(self) -> None:
+        plan = self.plan_structure_migration(self.compute_natural_target_sections())
+        self.apply_structure_migration(plan)
 
     def _rebuild_with_main_order(self, main_order: List[str]) -> None:
         adj_items = self.documentos.get(self.ATTACHMENTS_SECTION, [])
@@ -557,7 +814,10 @@ class ProjectConfig:
             "opciones": {
                 "marcadores_seccion": self.add_section_cover_bookmarks,
                 "marcadores_archivo": self.add_file_bookmarks,
-                "marcadores_importados": self.add_imported_bookmarks
+                "marcadores_importados": self.add_imported_bookmarks,
+                "portadas_capitulo": self.add_section_covers,
+                "numeracion_paginas": self.add_page_numbers,
+                "metadatos": self.pdf_metadata.to_dict(),
             },
             "documentos": {
                 sec: [item.to_dict() for item in items]
@@ -572,9 +832,10 @@ class ProjectConfig:
             json.dump(self.to_json_dict(), f, indent=4, ensure_ascii=False)
         self.config_file_path = target
 
-    def load_from_file(self, path: str) -> None:
+    def parse_json_bundle(self, path: str) -> LoadedJsonBundle:
+        """Lee y valida un JSON de configuración sin modificar el estado actual."""
         target = Path(path)
-        LOGGER.info("Cargando configuración JSON desde: %s", target)
+        LOGGER.info("Leyendo configuración JSON desde: %s", target)
         with target.open("r", encoding="utf-8") as f:
             data = json.load(f)
 
@@ -596,15 +857,49 @@ class ProjectConfig:
                 for entry in items_list
             ]
 
-        self.documentos = loaded_docs
-        self._normalize_order()
-        self.project_name = data.get("proyecto", target.stem)
+        target_main = [k for k in loaded_docs.keys() if k != self.ATTACHMENTS_SECTION]
+        if not target_main:
+            target_main = list(self.NATURAL_MAIN_SECTIONS)
+
+        loaded_attachments = list(loaded_docs.get(self.ATTACHMENTS_SECTION, []))
         opts = data.get("opciones", {})
-        self.add_section_cover_bookmarks = opts.get("marcadores_seccion", True)
-        self.add_file_bookmarks = opts.get("marcadores_archivo", True)
-        self.add_imported_bookmarks = opts.get("marcadores_importados", True)
-        self.config_file_path = target
-        LOGGER.info("Configuración cargada correctamente (%d secciones).", len(self.documentos))
+
+        return LoadedJsonBundle(
+            config_file_path=target,
+            project_name=data.get("proyecto", target.stem),
+            target_main_sections=target_main,
+            add_section_cover_bookmarks=opts.get("marcadores_seccion", True),
+            add_file_bookmarks=opts.get("marcadores_archivo", True),
+            add_imported_bookmarks=opts.get("marcadores_importados", True),
+            add_section_covers=opts.get("portadas_capitulo", False),
+            add_page_numbers=opts.get("numeracion_paginas", False),
+            pdf_metadata=PdfMetadataConfig.from_dict(opts.get("metadatos")),
+            loaded_attachments=loaded_attachments,
+        )
+
+    def apply_loaded_json_bundle(self, bundle: LoadedJsonBundle, plan: StructureMigrationPlan) -> None:
+        """Aplica la configuración cargada desde JSON y migra la estructura de capítulos."""
+        self.apply_structure_migration(plan)
+        if not self.documentos.get(self.ATTACHMENTS_SECTION) and bundle.loaded_attachments:
+            self.documentos[self.ATTACHMENTS_SECTION] = copy.deepcopy(bundle.loaded_attachments)
+            self.sort_attachments()
+
+        self.project_name = bundle.project_name
+        self.add_section_cover_bookmarks = bundle.add_section_cover_bookmarks
+        self.add_file_bookmarks = bundle.add_file_bookmarks
+        self.add_imported_bookmarks = bundle.add_imported_bookmarks
+        self.add_section_covers = bundle.add_section_covers
+        self.add_page_numbers = bundle.add_page_numbers
+        self.pdf_metadata = copy.deepcopy(bundle.pdf_metadata)
+        self.config_file_path = bundle.config_file_path
+        self._normalize_order()
+        LOGGER.info("Configuración JSON aplicada (%d capítulos principales).", len(self.get_main_sections()))
+
+    def load_from_file(self, path: str) -> None:
+        """Carga directa sin diálogo (útil si se invoca programáticamente)."""
+        bundle = self.parse_json_bundle(path)
+        plan = self.plan_structure_migration(bundle.target_main_sections)
+        self.apply_loaded_json_bundle(bundle, plan)
 
     def get_summary_stats(self) -> Tuple[int, int, int, int]:
         """
@@ -634,8 +929,8 @@ class ProjectConfig:
 
 class PDFCompilerWorker(QThread):
     """
-    Hilo dedicado para unir los PDFs de compilación, incrustar archivos adjuntos
-    activos (con descripción cuando es posible) y construir el índice jerárquico.
+    Hilo dedicado para unir los PDFs de compilación, generar portadas/numeración,
+    incrustar archivos adjuntos activos y construir el índice jerárquico.
     """
     progress_updated = Signal(int, str)
     compilation_finished = Signal(bool, str, int)
@@ -738,11 +1033,44 @@ class PDFCompilerWorker(QThread):
         except Exception as desc_exc:
             LOGGER.debug("No se pudo establecer /Desc para adjunto '%s': %s", filename, desc_exc)
 
+    def _stamp_page_numbers(self, writer: PdfWriter) -> None:
+        """Añade 'Página X de Y' en el pie de cada página compilada."""
+        total = len(writer.pages)
+        if total <= 0:
+            return
+        for idx, page in enumerate(writer.pages, start=1):
+            try:
+                mbox = page.mediabox
+                w_pt = float(mbox.width)
+                h_pt = float(mbox.height)
+                overlay_reader = build_page_number_overlay_reader(idx, total, w_pt, h_pt)
+                if len(overlay_reader.pages) > 0:
+                    page.merge_page(overlay_reader.pages[0])
+            except Exception as num_exc:
+                LOGGER.warning("No se pudo numerar la página %d: %s", idx, num_exc)
+
+    def _build_metadata_dict(self) -> Dict[str, str]:
+        meta = self.config.pdf_metadata
+        title = meta.title.strip() or self.config.project_name
+        out: Dict[str, str] = {
+            "/Title": title,
+            "/Creator": "APC - Architecture Project Compiler (pypdf)",
+            "/Producer": "pypdf / PySide6",
+        }
+        if meta.author.strip():
+            out["/Author"] = meta.author.strip()
+        if meta.subject.strip():
+            out["/Subject"] = meta.subject.strip()
+        if meta.keywords.strip():
+            out["/Keywords"] = meta.keywords.strip()
+        return out
+
     def run(self):
         LOGGER.info("Inicio de compilación PDF (pypdf) -> '%s'", self.output_path)
         writer = PdfWriter()
         current_page_0based = 0
         section_outlines: Dict[str, Any] = {}
+        sections_with_cover: set = set()
 
         tasks: List[Tuple[str, DocumentItem]] = []
         for sec, items in self.config.documentos.items():
@@ -793,6 +1121,23 @@ class PDFCompilerWorker(QThread):
                 if not page_indices:
                     continue
 
+                section_bookmark_page_0based = current_page_0based
+
+                if self.config.add_section_covers and section not in sections_with_cover:
+                    first_page = reader.pages[page_indices[0]]
+                    w_pt = float(first_page.mediabox.width)
+                    h_pt = float(first_page.mediabox.height)
+                    cover_reader = build_section_cover_pdf_reader(
+                        project_name=self.config.project_name,
+                        section_label=sec_label,
+                        width_pt=w_pt,
+                        height_pt=h_pt
+                    )
+                    if len(cover_reader.pages) > 0:
+                        writer.add_page(cover_reader.pages[0])
+                        sections_with_cover.add(section)
+                        current_page_0based += 1
+
                 doc_start_page_0based = current_page_0based
                 page_map: Dict[int, int] = {}
 
@@ -807,7 +1152,7 @@ class PDFCompilerWorker(QThread):
                     if section not in section_outlines:
                         section_outlines[section] = writer.add_outline_item(
                             title=sec_label,
-                            page_number=doc_start_page_0based
+                            page_number=section_bookmark_page_0based
                         )
                     sec_outline = section_outlines[section]
 
@@ -853,16 +1198,16 @@ class PDFCompilerWorker(QThread):
                 except Exception as att_exc:
                     LOGGER.warning("No se pudo adjuntar '%s' al PDF: %s", adj_path.name, att_exc)
 
+            if self.config.add_page_numbers:
+                self.progress_updated.emit(90, "Numerando páginas del PDF...")
+                self._stamp_page_numbers(writer)
+
             total_compiled_pages = len(writer.pages)
             if total_compiled_pages == 0:
                 raise ValueError("El PDF resultante tiene 0 páginas. Revise los rangos seleccionados.")
 
             self.progress_updated.emit(95, "Escribiendo metadatos y guardando PDF...")
-            writer.add_metadata({
-                "/Title": self.config.project_name,
-                "/Creator": "APC - Architecture Project Compiler (pypdf)",
-                "/Producer": "pypdf / PySide6"
-            })
+            writer.add_metadata(self._build_metadata_dict())
 
             with open(self.output_path, "wb") as out_f:
                 writer.write(out_f)
@@ -887,8 +1232,53 @@ class PDFCompilerWorker(QThread):
 
 
 # ==============================================================================
-# 4. WIDGETS PERSONALIZADOS (DRAG & DROP Y TARJETAS DE DOCUMENTOS)
+# 4. WIDGETS PERSONALIZADOS Y DIÁLOGOS
 # ==============================================================================
+
+class MetadataDialog(QDialog):
+    """Diálogo para configurar los metadatos del PDF compilado."""
+
+    def __init__(self, metadata: PdfMetadataConfig, default_title: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Metadatos del PDF")
+        self.resize(460, 240)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.txt_title = QLineEdit(metadata.title)
+        self.txt_title.setPlaceholderText(f"Por defecto: {default_title}")
+
+        self.txt_author = QLineEdit(metadata.author)
+        self.txt_author.setPlaceholderText("Autor o estudio de arquitectura")
+
+        self.txt_subject = QLineEdit(metadata.subject)
+        self.txt_subject.setPlaceholderText("Asunto o descripción del proyecto")
+
+        self.txt_keywords = QLineEdit(metadata.keywords)
+        self.txt_keywords.setPlaceholderText("Palabras clave separadas por comas")
+
+        form.addRow("Título:", self.txt_title)
+        form.addRow("Autor:", self.txt_author)
+        form.addRow("Asunto:", self.txt_subject)
+        form.addRow("Palabras clave:", self.txt_keywords)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_metadata(self) -> PdfMetadataConfig:
+        return PdfMetadataConfig(
+            title=self.txt_title.text().strip(),
+            author=self.txt_author.text().strip(),
+            subject=self.txt_subject.text().strip(),
+            keywords=self.txt_keywords.text().strip(),
+        )
+
 
 class DocumentStackWidget(QListWidget):
     """
@@ -1612,6 +2002,7 @@ class APCMainWindow(QMainWindow):
         con la esquina superior izquierda del botón de configuración.
         """
         menu = QMenu(self)
+
         bookmarks_menu = menu.addMenu("Marcadores")
 
         act_sec = QAction("Marcadores por capítulo CTE", bookmarks_menu)
@@ -1633,6 +2024,26 @@ class APCMainWindow(QMainWindow):
         bookmarks_menu.addAction(act_file)
         bookmarks_menu.addAction(act_imp)
 
+        menu.addSeparator()
+
+        act_covers = QAction("Portadas por capítulo CTE", menu)
+        act_covers.setCheckable(True)
+        act_covers.setChecked(self.config.add_section_covers)
+        act_covers.toggled.connect(self._on_toggle_section_covers)
+        menu.addAction(act_covers)
+
+        act_numbers = QAction("Numeración de páginas", menu)
+        act_numbers.setCheckable(True)
+        act_numbers.setChecked(self.config.add_page_numbers)
+        act_numbers.toggled.connect(self._on_toggle_page_numbers)
+        menu.addAction(act_numbers)
+
+        menu.addSeparator()
+
+        act_meta = QAction("Metadatos...", menu)
+        act_meta.triggered.connect(self._action_edit_pdf_metadata)
+        menu.addAction(act_meta)
+
         btn_top_left = self.btn_settings.mapToGlobal(QPoint(0, 0))
         menu_size = menu.sizeHint()
         target_pos = QPoint(btn_top_left.x(), btn_top_left.y() - menu_size.height())
@@ -1646,6 +2057,22 @@ class APCMainWindow(QMainWindow):
 
     def _on_toggle_imported_bookmarks(self, checked: bool):
         self.config.add_imported_bookmarks = checked
+
+    def _on_toggle_section_covers(self, checked: bool):
+        self.config.add_section_covers = checked
+        estado = "activadas" if checked else "desactivadas"
+        self.status_bar.showMessage(f"Portadas por capítulo CTE {estado}.")
+
+    def _on_toggle_page_numbers(self, checked: bool):
+        self.config.add_page_numbers = checked
+        estado = "activada" if checked else "desactivada"
+        self.status_bar.showMessage(f"Numeración de páginas {estado}.")
+
+    def _action_edit_pdf_metadata(self):
+        dlg = MetadataDialog(self.config.pdf_metadata, self.config.project_name, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.config.pdf_metadata = dlg.get_metadata()
+            self.status_bar.showMessage("Metadatos del PDF actualizados.")
 
     def _create_toolbar(self):
         tb = QToolBar("Barra Principal")
@@ -1913,8 +2340,12 @@ class APCMainWindow(QMainWindow):
         act_add_sec = menu.addAction("➕ Nuevo capítulo / sección...")
         act_add_sec.triggered.connect(self._action_add_section)
 
-        act_restore_order = menu.addAction("↺ Restaurar orden natural CTE")
+        restore_menu = menu.addMenu("↺ Restaurar")
+        act_restore_order = restore_menu.addAction("Restaurar orden CTE")
         act_restore_order.triggered.connect(self._action_restore_natural_order)
+
+        act_restore_default = restore_menu.addAction("Restaurar estructura por defecto")
+        act_restore_default.triggered.connect(self._action_restore_default_structure)
 
         if item:
             sec = item.data(0, Qt.ItemDataRole.UserRole)
@@ -1958,7 +2389,7 @@ class APCMainWindow(QMainWindow):
                 act_clear = menu.addAction("🧹 Vaciar documentos del capítulo")
                 act_clear.triggered.connect(lambda: self._action_clear_section(sec))
 
-                if not is_attachments and len(main_secs) > 1:
+                if not self.config.is_protected_section(sec) and len(main_secs) > len(self.config.NATURAL_MAIN_SECTIONS):
                     menu.addSeparator()
                     act_del = menu.addAction("🗑️ Eliminar capítulo")
                     act_del.triggered.connect(lambda: self._action_remove_section(sec))
@@ -2085,10 +2516,92 @@ class APCMainWindow(QMainWindow):
                 f"Capítulo '{self.config.get_section_label(sec)}' movido a posición {target_main_idx + 1}."
             )
 
-    def _action_restore_natural_order(self):
-        self.config.restore_natural_section_order()
+    def _confirm_structure_migration_dialog(
+        self,
+        plan: StructureMigrationPlan,
+        accept_label: str,
+        reject_label: str,
+        context_intro: str
+    ) -> bool:
+        """Muestra un único diálogo informativo con los cambios previstos y la decisión del usuario."""
+        first_label = self.config.get_section_label(plan.first_target_section)
+        lines: List[str] = [
+            context_intro,
+            "",
+        ]
+
+        if not plan.has_similarities:
+            lines.append(
+                f"No se han encontrado capítulos coincidentes. Si autoriza el cambio, todos los "
+                f"documentos de capítulos se cargarán en '{first_label}'."
+            )
+        else:
+            lines.append(
+                "Se han encontrado capítulos coincidentes: se conservará el orden previo de los "
+                f"documentos en los capítulos mantenidos, y los documentos de capítulos que ya no "
+                f"existan pasarán al final de '{first_label}'."
+            )
+
+        lines.append("Los archivos de 'ADJUNTOS (NO VISABLES)' se mantendrán en Adjuntos.")
+
+        if plan.changes_summary:
+            lines.append("")
+            lines.append("Cambios previstos:")
+            for ch in plan.changes_summary:
+                lines.append(f"• {ch}")
+
+        msg_box = QMessageBox(self)
+        msg_box.setIcon(QMessageBox.Icon.Warning)
+        msg_box.setWindowTitle("Cambios en la estructura documental")
+        msg_box.setText("\n".join(lines))
+        btn_apply = msg_box.addButton(accept_label, QMessageBox.ButtonRole.AcceptRole)
+        btn_cancel = msg_box.addButton(reject_label, QMessageBox.ButtonRole.RejectRole)
+        msg_box.setDefaultButton(btn_cancel)
+        msg_box.exec()
+
+        return msg_box.clickedButton() == btn_apply
+
+    def _execute_structure_restore(self, target_sections: List[str], success_msg: str):
+        """
+        Comprueba diferencias entre la estructura actual y `target_sections`,
+        muestra un único diálogo informativo con opción de no cargar si hay cambios,
+        y aplica la migración respetando `adjuntos`.
+        """
+        plan = self.config.plan_structure_migration(target_sections)
+
+        if not plan.has_differences:
+            self.config.apply_structure_migration(plan)
+            self._refresh_all()
+            self.status_bar.showMessage(success_msg)
+            return
+
+        authorized = self._confirm_structure_migration_dialog(
+            plan=plan,
+            accept_label="Restaurar estructura",
+            reject_label="No cargar estructura",
+            context_intro="La estructura de capítulos actual difiere de la estructura que se va a cargar."
+        )
+        if not authorized:
+            self.status_bar.showMessage("Restauración cancelada; se mantuvo la estructura actual.")
+            return
+
+        self.config.apply_structure_migration(plan)
+        if self.current_section not in self.config.documentos:
+            self.current_section = plan.first_target_section
         self._refresh_all()
-        self.status_bar.showMessage("Orden natural de capítulos restaurado ('Adjuntos' al final).")
+        self.status_bar.showMessage(success_msg)
+
+    def _action_restore_natural_order(self):
+        self._execute_structure_restore(
+            self.config.compute_natural_target_sections(),
+            "Orden natural CTE restaurado ('Adjuntos' al final)."
+        )
+
+    def _action_restore_default_structure(self):
+        self._execute_structure_restore(
+            self.config.compute_default_target_sections(),
+            "Estructura de capítulos por defecto restaurada ('Adjuntos' al final)."
+        )
 
     def _action_add_section(self):
         name, ok = QInputDialog.getText(
@@ -2131,7 +2644,12 @@ class APCMainWindow(QMainWindow):
             self._refresh_all()
 
     def _action_remove_section(self, sec: str):
-        if sec == self.config.ATTACHMENTS_SECTION:
+        if self.config.is_protected_section(sec):
+            QMessageBox.information(
+                self,
+                "Capítulo obligatorio",
+                f"'{self.config.get_section_label(sec)}' forma parte de la estructura base y no puede eliminarse."
+            )
             return
         reply = QMessageBox.question(
             self,
@@ -2290,8 +2808,28 @@ class APCMainWindow(QMainWindow):
 
     def _load_json_path(self, path: str):
         try:
-            self.config.load_from_file(path)
-            self.current_section = self.config.get_sections()[0]
+            bundle = self.config.parse_json_bundle(path)
+            plan = self.config.plan_structure_migration(bundle.target_main_sections)
+
+            if plan.has_differences:
+                authorized = self._confirm_structure_migration_dialog(
+                    plan=plan,
+                    accept_label="Cargar estructura",
+                    reject_label="No cargar estructura",
+                    context_intro=(
+                        f"La estructura de capítulos de '{bundle.config_file_path.name}' "
+                        "difiere de la estructura actual."
+                    )
+                )
+                if not authorized:
+                    self.status_bar.showMessage(
+                        f"Carga de '{bundle.config_file_path.name}' cancelada por el usuario."
+                    )
+                    return
+
+            self.config.apply_loaded_json_bundle(bundle, plan)
+            if self.current_section not in self.config.documentos:
+                self.current_section = self.config.get_sections()[0]
             self._refresh_all()
             self.status_bar.showMessage(f"Configuración cargada: {path}")
         except Exception as e:
