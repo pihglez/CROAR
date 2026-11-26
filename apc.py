@@ -25,6 +25,7 @@ __date__   ="25/11/26"
 
 
 import sys
+import math
 import logging
 import traceback
 from pathlib import Path
@@ -93,8 +94,11 @@ from typing import List, Dict, Optional, Tuple, Any
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import Destination, NameObject, TextStringObject
 
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QPoint, QUrl
-from PySide6.QtGui import QAction, QKeySequence, QDesktopServices
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QPoint, QUrl, QRectF
+from PySide6.QtGui import (
+    QAction, QKeySequence, QDesktopServices, QIcon, QPixmap,
+    QPainter, QPen, QColor, QPainterPath
+)
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QTreeWidget, QTreeWidgetItem, QListWidget, QListWidgetItem,
@@ -105,8 +109,62 @@ from PySide6.QtWidgets import (
 
 
 # ==============================================================================
-# 1. UTILIDADES Y PARSEO DE RANGOS DE PÁGINAS
+# 1. UTILIDADES, PARSEO DE RANGOS Y GENERACIÓN DE ICONOS
 # ==============================================================================
+
+def build_gear_icon(size: int = 20, color_hex: str = "#e2e8f0") -> QIcon:
+    """Genera un icono limpio de rueda dentada mediante QPainter."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    cx = size / 2.0
+    cy = size / 2.0
+    outer_r = size * 0.42
+    inner_r = size * 0.30
+    hole_r = size * 0.14
+    teeth = 8
+
+    path = QPainterPath()
+    step = (2.0 * math.pi) / teeth
+    tooth_half = step * 0.20
+    valley_half = step * 0.30
+
+    for i in range(teeth):
+        a = i * step
+        a1 = a - valley_half
+        a2 = a - tooth_half
+        a3 = a + tooth_half
+        a4 = a + valley_half
+
+        p1x, p1y = cx + inner_r * math.cos(a1), cy + inner_r * math.sin(a1)
+        p2x, p2y = cx + outer_r * math.cos(a2), cy + outer_r * math.sin(a2)
+        p3x, p3y = cx + outer_r * math.cos(a3), cy + outer_r * math.sin(a3)
+        p4x, p4y = cx + inner_r * math.cos(a4), cy + inner_r * math.sin(a4)
+
+        if i == 0:
+            path.moveTo(p1x, p1y)
+        else:
+            path.lineTo(p1x, p1y)
+        path.lineTo(p2x, p2y)
+        path.lineTo(p3x, p3y)
+        path.lineTo(p4x, p4y)
+
+    path.closeSubpath()
+
+    hole_path = QPainterPath()
+    hole_path.addEllipse(QRectF(cx - hole_r, cy - hole_r, hole_r * 2.0, hole_r * 2.0))
+    gear_shape = path.subtracted(hole_path)
+
+    painter.setPen(QPen(QColor(color_hex), 1.0))
+    painter.setBrush(QColor(color_hex))
+    painter.drawPath(gear_shape)
+    painter.end()
+
+    return QIcon(pixmap)
+
 
 def parse_page_ranges(range_str: str, max_pages: int) -> List[int]:
     """
@@ -781,7 +839,6 @@ class PDFCompilerWorker(QThread):
                             parent_outline=effective_parent
                         )
 
-            # Incrustar archivos activos de 'adjuntos' como archivos embebidos en el PDF
             adj_items = self.config.documentos.get(self.config.ATTACHMENTS_SECTION, [])
             for adj in adj_items:
                 if not adj.included:
@@ -1351,6 +1408,17 @@ QPushButton {
 QPushButton:hover {
     background-color: #323846;
 }
+QPushButton#GearBtn {
+    background-color: #262a34;
+    color: #e2e8f0;
+    border: 1px solid #374151;
+    border-radius: 6px;
+    padding: 6px;
+}
+QPushButton#GearBtn:hover {
+    background-color: #323846;
+    border-color: #4f8ff7;
+}
 QPushButton#PrimaryBtn {
     background-color: #2563eb;
     color: #ffffff;
@@ -1509,22 +1577,15 @@ class APCMainWindow(QMainWindow):
         root_layout.addWidget(splitter, stretch=1)
 
         footer_layout = QHBoxLayout()
-        footer_layout.setSpacing(14)
+        footer_layout.setSpacing(12)
 
-        self.chk_bm_sections = QCheckBox("Marcadores por capítulo CTE")
-        self.chk_bm_sections.setChecked(True)
-        self.chk_bm_sections.toggled.connect(self._on_options_changed)
-
-        self.chk_bm_files = QCheckBox("Marcadores por documento")
-        self.chk_bm_files.setChecked(True)
-        self.chk_bm_files.toggled.connect(self._on_options_changed)
-
-        self.chk_bm_imported = QCheckBox("Mantener marcadores de PDFs importados")
-        self.chk_bm_imported.setChecked(True)
-        self.chk_bm_imported.setToolTip(
-            "Conserva y anida jerárquicamente los marcadores de los PDFs importados"
-        )
-        self.chk_bm_imported.toggled.connect(self._on_options_changed)
+        self.btn_settings = QPushButton()
+        self.btn_settings.setObjectName("GearBtn")
+        self.btn_settings.setIcon(build_gear_icon(20, "#e2e8f0"))
+        self.btn_settings.setIconSize(QSize(20, 20))
+        self.btn_settings.setFixedSize(36, 36)
+        self.btn_settings.setToolTip("Configuración")
+        self.btn_settings.clicked.connect(self._show_pdf_settings_menu)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
@@ -1535,9 +1596,7 @@ class APCMainWindow(QMainWindow):
         self.btn_compile.setObjectName("SuccessBtn")
         self.btn_compile.clicked.connect(self._action_compile_pdf)
 
-        footer_layout.addWidget(self.chk_bm_sections)
-        footer_layout.addWidget(self.chk_bm_files)
-        footer_layout.addWidget(self.chk_bm_imported)
+        footer_layout.addWidget(self.btn_settings)
         footer_layout.addStretch()
         footer_layout.addWidget(self.progress_bar)
         footer_layout.addWidget(self.btn_compile)
@@ -1546,6 +1605,47 @@ class APCMainWindow(QMainWindow):
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage(f"Listo. Log en: {self.log_path.name}")
+
+    def _show_pdf_settings_menu(self):
+        """
+        Muestra el menú de configuración del PDF alineando su esquina inferior izquierda
+        con la esquina superior izquierda del botón de configuración.
+        """
+        menu = QMenu(self)
+        bookmarks_menu = menu.addMenu("Marcadores")
+
+        act_sec = QAction("Marcadores por capítulo CTE", bookmarks_menu)
+        act_sec.setCheckable(True)
+        act_sec.setChecked(self.config.add_section_cover_bookmarks)
+        act_sec.toggled.connect(self._on_toggle_section_bookmarks)
+
+        act_file = QAction("Marcadores por documento", bookmarks_menu)
+        act_file.setCheckable(True)
+        act_file.setChecked(self.config.add_file_bookmarks)
+        act_file.toggled.connect(self._on_toggle_file_bookmarks)
+
+        act_imp = QAction("Mantener marcadores de PDFs importados", bookmarks_menu)
+        act_imp.setCheckable(True)
+        act_imp.setChecked(self.config.add_imported_bookmarks)
+        act_imp.toggled.connect(self._on_toggle_imported_bookmarks)
+
+        bookmarks_menu.addAction(act_sec)
+        bookmarks_menu.addAction(act_file)
+        bookmarks_menu.addAction(act_imp)
+
+        btn_top_left = self.btn_settings.mapToGlobal(QPoint(0, 0))
+        menu_size = menu.sizeHint()
+        target_pos = QPoint(btn_top_left.x(), btn_top_left.y() - menu_size.height())
+        menu.exec(target_pos)
+
+    def _on_toggle_section_bookmarks(self, checked: bool):
+        self.config.add_section_cover_bookmarks = checked
+
+    def _on_toggle_file_bookmarks(self, checked: bool):
+        self.config.add_file_bookmarks = checked
+
+    def _on_toggle_imported_bookmarks(self, checked: bool):
+        self.config.add_imported_bookmarks = checked
 
     def _create_toolbar(self):
         tb = QToolBar("Barra Principal")
@@ -1602,9 +1702,6 @@ class APCMainWindow(QMainWindow):
         self._refresh_tree()
         self._refresh_stack()
         self._refresh_kpis()
-        self.chk_bm_sections.setChecked(self.config.add_section_cover_bookmarks)
-        self.chk_bm_files.setChecked(self.config.add_file_bookmarks)
-        self.chk_bm_imported.setChecked(self.config.add_imported_bookmarks)
 
     def _refresh_kpis(self):
         active_files, total_pages, errors, excluded_files = self.config.get_summary_stats()
@@ -1649,7 +1746,6 @@ class APCMainWindow(QMainWindow):
         for sec in self.config.get_main_sections():
             self._add_section_tree_row(sec, is_attachments=False)
 
-        # Separador sin texto ("") entre capítulos principales y adjuntos
         sep_item = QTreeWidgetItem(self.tree_sections)
         sep_item.setText(0, "")
         sep_item.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -1809,11 +1905,6 @@ class APCMainWindow(QMainWindow):
             items[index].description = new_desc
             self._refresh_stack()
             self.status_bar.showMessage("Descripción actualizada.")
-
-    def _on_options_changed(self):
-        self.config.add_section_cover_bookmarks = self.chk_bm_sections.isChecked()
-        self.config.add_file_bookmarks = self.chk_bm_files.isChecked()
-        self.config.add_imported_bookmarks = self.chk_bm_imported.isChecked()
 
     def _show_section_context_menu(self, pos: QPoint):
         item = self.tree_sections.itemAt(pos)
