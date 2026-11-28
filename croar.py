@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 #-------------------------------------------------------------------------------
 # Name:        Compilador de pROyectos de ARquitectura
-# Purpose:     
+# Purpose:
 """
 CROAR - Compilador de pROyectos de ARquitectura
 Herramienta multiplataforma para estructurar, organizar y compilar proyectos
@@ -22,7 +22,7 @@ Compilación PyInstaller:
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G."
 __version__="0.1.0"
-__date__   ="25/11/26"
+__date__   ="28/11/26"
 
 
 import io
@@ -1854,7 +1854,38 @@ class PhaseChaptersDialog(QDialog):
         layout.addLayout(phase_row)
 
         self.list_chapters = QListWidget()
+        self.list_chapters.setObjectName("PhaseChapterList")
         self.list_chapters.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.list_chapters.setStyleSheet("""
+            QListWidget#PhaseChapterList {
+                background-color: #1b1e24;
+                border: 1px solid #3b4252;
+                border-radius: 6px;
+                padding: 4px;
+                outline: none;
+            }
+            QListWidget#PhaseChapterList::item {
+                background-color: #222630;
+                color: #cbd5e1;
+                border: 1px solid #475569;
+                border-radius: 5px;
+                padding: 7px 10px;
+                margin: 2px 0px;
+            }
+            QListWidget#PhaseChapterList::item:hover:!selected {
+                background-color: #292e3b;
+                border-color: #64748b;
+                color: #f1f5f9;
+            }
+            QListWidget#PhaseChapterList::item:selected,
+            QListWidget#PhaseChapterList::item:selected:active,
+            QListWidget#PhaseChapterList::item:selected:!active {
+                background-color: #1d4ed8;
+                color: #ffffff;
+                border: 1px solid #60a5fa;
+                font-weight: 600;
+            }
+        """)
         layout.addWidget(self.list_chapters, stretch=1)
 
         add_row = QHBoxLayout()
@@ -2147,7 +2178,26 @@ class DocumentStackWidget(QListWidget):
         self.setSpacing(6)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self.context_menu_requested.emit)
+        self.itemSelectionChanged.connect(self.refresh_selection_states)
+        self.currentRowChanged.connect(lambda _row: self.refresh_selection_states())
         self._drag_source_row: Optional[int] = None
+
+    def refresh_selection_states(self) -> None:
+        """Sincroniza el estado visual de selección en cada DocumentCardWidget."""
+        selected_rows = {
+            self.row(it)
+            for it in self.selectedItems()
+            if it is not None and self.row(it) >= 0
+        }
+        current_row = self.currentRow()
+        for row in range(self.count()):
+            item = self.item(row)
+            widget = self.itemWidget(item) if item is not None else None
+            if isinstance(widget, DocumentCardWidget):
+                is_selected = (row in selected_rows) or (
+                    not selected_rows and row == current_row and current_row >= 0
+                )
+                widget.set_selected(is_selected)
 
     def set_attachments_mode(self, is_attachments: bool) -> None:
         self.is_attachments = is_attachments
@@ -2251,7 +2301,20 @@ class DocumentCardWidget(QFrame):
         self.doc_item = doc_item
         self.is_attachments = is_attachments
         self.setObjectName("DocCardExcluded" if not self.doc_item.included else "DocCard")
+        self.setProperty("selected", False)
         self._build_ui()
+
+    def set_selected(self, selected: bool) -> None:
+        """Actualiza el estado visual de selección (borde azul si está seleccionada, gris si no)."""
+        is_sel = bool(selected)
+        if self.property("selected") == is_sel:
+            return
+        self.setProperty("selected", is_sel)
+        style = self.style()
+        if style is not None:
+            style.unpolish(self)
+            style.polish(self)
+        self.update()
 
     def _build_ui(self):
         main_layout = QHBoxLayout(self)
@@ -2468,7 +2531,7 @@ class QIconProvider:
     MAIN_WINDOW_ICON = """
 <svg width="800px" height="800px" viewBox="0 0 36 36" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" aria-hidden="true" role="img" class="iconify iconify--twemoji" preserveAspectRatio="xMidYMid meet"><path fill="#C6E5B3" d="M36 22c0 7.456-8.059 12-18 12S0 29.456 0 22S8.059 7 18 7s18 7.544 18 15z"></path><path fill="#77B255" d="M31.755 12.676A5.986 5.986 0 0 0 34 8a6 6 0 0 0-11.851-1.315A11.785 11.785 0 0 0 18 5.927c-1.465 0-2.861.275-4.149.758A6 6 0 0 0 2 8c0 1.891.877 3.576 2.245 4.676C1.6 15.356 0 18.685 0 22c0 7.456 8.059 1 18 1s18 6.456 18-1c0-3.315-1.6-6.644-4.245-9.324z"></path><circle fill="#FFF" cx="7.5" cy="7.5" r="3.5"></circle><circle fill="#292F33" cx="7.5" cy="7.5" r="1.5"></circle><circle fill="#FFF" cx="28.5" cy="7.5" r="3.5"></circle><circle fill="#292F33" cx="28.5" cy="7.5" r="1.5"></circle><circle fill="#5C913B" cx="14" cy="20" r="1"></circle><circle fill="#5C913B" cx="22" cy="20" r="1"></circle></svg>
     """
-    
+
     @staticmethod
     def _svg_to_icon(svg_content: str) -> QIcon:
         """
@@ -2595,21 +2658,27 @@ QListWidget::item {
     background: transparent;
     border: none;
 }
-QListWidget::item:selected QFrame#DocCard, QListWidget::item:selected QFrame#DocCardExcluded {
-    border: 1px solid #3b82f6;
-}
 QFrame#DocCard {
     background-color: #222630;
-    border: 1px solid #313746;
+    border: 1px solid #64748b;
     border-radius: 8px;
 }
 QFrame#DocCard:hover {
-    border-color: #4b5563;
+    border-color: #94a3b8;
+}
+QFrame#DocCard[selected="true"] {
+    border: 2px solid #3b82f6;
 }
 QFrame#DocCardExcluded {
     background-color: #1a1c22;
-    border: 1px dashed #52525b;
+    border: 1px dashed #64748b;
     border-radius: 8px;
+}
+QFrame#DocCardExcluded:hover {
+    border-color: #94a3b8;
+}
+QFrame#DocCardExcluded[selected="true"] {
+    border: 2px solid #3b82f6;
 }
 QLabel#OrderBadge {
     background-color: #2d3545;
@@ -3304,15 +3373,20 @@ class APCMainWindow(QMainWindow):
 
         act_covers = QAction("Portadas por capítulo CTE", menu)
         act_covers.setCheckable(True)
-        act_covers.setChecked(self.config.add_section_covers)
+        # act_covers.setChecked(self.config.add_section_covers)
+        act_covers.setChecked(False)
         act_covers.toggled.connect(self._on_toggle_section_covers)
         menu.addAction(act_covers)
 
         act_numbers = QAction("Numeración de páginas", menu)
         act_numbers.setCheckable(True)
-        act_numbers.setChecked(self.config.add_page_numbers)
+        # act_numbers.setChecked(self.config.add_page_numbers)
+        act_numbers.setChecked(False)
         act_numbers.toggled.connect(self._on_toggle_page_numbers)
         menu.addAction(act_numbers)
+
+        # Separador bajo "Numeración de páginas"
+        menu.addSeparator()
 
         act_bring_struct = QAction("Al crear nueva fase, traer estructura de archivos", menu)
         act_bring_struct.setCheckable(True)
@@ -3326,9 +3400,22 @@ class APCMainWindow(QMainWindow):
         act_phase_chapters.triggered.connect(self._action_configure_phase_chapters)
         menu.addAction(act_phase_chapters)
 
+        # Separador sobre "Metadatos..."
+        menu.addSeparator()
+
         act_meta = QAction("Metadatos...", menu)
         act_meta.triggered.connect(self._action_edit_pdf_metadata)
         menu.addAction(act_meta)
+
+        # Separador bajo "Metadatos..." y submenú "Interfaz"
+        menu.addSeparator()
+
+        ui_menu = menu.addMenu("Interfaz")
+        act_show_toolbar = QAction("Mostrar barra principal", ui_menu)
+        act_show_toolbar.setCheckable(True)
+        act_show_toolbar.setChecked(self._is_main_toolbar_visible())
+        act_show_toolbar.toggled.connect(self._on_toggle_main_toolbar)
+        ui_menu.addAction(act_show_toolbar)
 
         btn_top_left = self.btn_settings.mapToGlobal(QPoint(0, 0))
         menu_size = menu.sizeHint()
@@ -3388,6 +3475,28 @@ class APCMainWindow(QMainWindow):
     def _on_toggle_imported_bookmarks(self, checked: bool):
         self.config.add_imported_bookmarks = checked
 
+    def _get_main_toolbar(self) -> Optional[QToolBar]:
+        if hasattr(self, "main_toolbar") and isinstance(self.main_toolbar, QToolBar):
+            return self.main_toolbar
+        return self.findChild(QToolBar, "MainToolBar")
+
+    def _is_main_toolbar_visible(self) -> bool:
+        tb = self._get_main_toolbar()
+        return bool(tb and tb.isVisible())
+
+    def _on_toggle_main_toolbar(self, checked: bool) -> None:
+        tb = self._get_main_toolbar()
+        if tb is None:
+            return
+        visible = bool(checked)
+        tb.setVisible(visible)
+        estado = "visible" if visible else "oculta"
+        self.status_bar.showMessage(f"Barra principal {estado}.")
+
+    def _on_toolbar_visibility_changed(self, visible: bool) -> None:
+        estado = "visible" if visible else "oculta"
+        self.status_bar.showMessage(f"Barra principal {estado}.")
+
     def _on_toggle_section_covers(self, checked: bool):
         self.config.add_section_covers = checked
         estado = "activadas" if checked else "desactivadas"
@@ -3407,6 +3516,8 @@ class APCMainWindow(QMainWindow):
     def _create_toolbar(self):
         tb = QToolBar("Barra Principal")
         tb.setMovable(False)
+        tb.visibilityChanged.connect(self._on_toolbar_visibility_changed)
+        self.main_toolbar = tb
         self.addToolBar(tb)
 
         act_new = QAction("Nuevo Proyecto", self)
@@ -3589,6 +3700,8 @@ class APCMainWindow(QMainWindow):
 
         if 0 <= selected_row < self.list_stack.count():
             self.list_stack.setCurrentRow(selected_row)
+
+        self.list_stack.refresh_selection_states()
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
