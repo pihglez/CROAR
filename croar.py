@@ -3,12 +3,13 @@
 # Name:        Compilador de pROyectos de ARquitectura
 # Purpose:     
 """
-APC - Architecture Project Compiler (Compilador de Proyectos CTE)
+CROAR - Compilador de pROyectos de ARquitectura
 Herramienta multiplataforma para estructurar, organizar y compilar proyectos
 de arquitectura en PDF según el Código Técnico de la Edificación (CTE).
 
 Requisitos: Python 3.10+, PySide6, pypdf
-Compilación PyInstaller: pyinstaller --noconfirm --onefile --windowed --name APC apc.py
+Compilación PyInstaller:
+    pyinstaller --noconfirm --onefile --windowed --name CROAR croar.py
 """
 #
 # Author:      Pedro I. Hernández G. :: Arquitecto
@@ -33,7 +34,7 @@ from pathlib import Path
 
 
 # ==============================================================================
-# 0. SISTEMA DE LOGGING (apc.log) - INICIALIZADO ANTES DE LIBRERÍAS EXTERNAS
+# 0. SISTEMA DE LOGGING (croar.log) - INICIALIZADO ANTES DE LIBRERÍAS EXTERNAS
 # ==============================================================================
 
 LOGGER = logging.getLogger("CROAR")
@@ -77,7 +78,7 @@ def setup_logging() -> Path:
 
     LOGGER.info("==========================================================")
     LOGGER.info(
-        "Iniciando APC | Python %s | Frozen=%s",
+        "Iniciando CROAR | Python %s | Frozen=%s",
         sys.version.split()[0],
         getattr(sys, "frozen", False)
     )
@@ -95,11 +96,13 @@ from typing import List, Dict, Optional, Tuple, Any
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import Destination, NameObject, TextStringObject
 
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QPoint, QUrl, QRectF, QMarginsF
+from PySide6.QtCore import (Qt, QThread, Signal, QSize, QPoint, QUrl, QRectF,
+    QMarginsF, QByteArray)
 from PySide6.QtGui import (
     QAction, QKeySequence, QDesktopServices, QIcon, QPixmap,
     QPainter, QPen, QColor, QPainterPath, QPdfWriter, QPageSize, QPageLayout, QFont
 )
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QTreeWidget, QTreeWidgetItem, QListWidget, QListWidgetItem,
@@ -982,6 +985,33 @@ class ProjectConfig:
         new_dict[self.ATTACHMENTS_SECTION] = adj_items
         phase.documentos = new_dict
 
+    def _get_phases_in_visual_order(self) -> List[PhaseCompilation]:
+        order = getattr(self, "phase_tab_order", None)
+        if not isinstance(order, list) or not order:
+            return list(self.phases)
+        p_map = {p.phase_key: p for p in self.phases}
+        ordered = [p_map[k] for k in order if k in p_map]
+        for p in self.phases:
+            if p not in ordered:
+                ordered.append(p)
+        return ordered
+
+    def _apply_section_order_to_docs(
+        self,
+        docs: Dict[str, List[DocumentItem]],
+        ordered_main_keys: List[str]
+    ) -> Dict[str, List[DocumentItem]]:
+        adj = docs.get(self.ATTACHMENTS_SECTION, [])
+        rebuilt: Dict[str, List[DocumentItem]] = {}
+        for k in ordered_main_keys:
+            if k in docs and k != self.ATTACHMENTS_SECTION and k not in rebuilt:
+                rebuilt[k] = docs[k]
+        for k, items in docs.items():
+            if k not in rebuilt and k != self.ATTACHMENTS_SECTION:
+                rebuilt[k] = items
+        rebuilt[self.ATTACHMENTS_SECTION] = adj
+        return rebuilt
+
     def add_document(self, section: str, file_path: str, page_range: str = "all") -> DocumentItem:
         if section not in self.documentos:
             self.documentos[section] = []
@@ -1058,11 +1088,29 @@ class ProjectConfig:
 
     def to_json_dict(self) -> dict:
         phases_payload: Dict[str, dict] = {}
-        for phase in self.phases:
+        ordered_phases = self._get_phases_in_visual_order()
+
+        for phase in ordered_phases:
             self._normalize_order(phase)
-            phases_payload[phase.phase_key] = phase.to_dict(self.ATTACHMENTS_SECTION)
+            phase_dict = phase.to_dict(self.ATTACHMENTS_SECTION)
+            phase_dict["es_personalizada"] = bool(
+                getattr(phase, "is_custom", phase.phase_key not in self.DEFAULT_PHASE_TITLES)
+            )
+            phase_dict["orden_capitulos"] = self.get_main_sections(phase)
+            phase_dict["historial_compilacion"] = {
+                "num_compilaciones": int(getattr(phase, "compilation_count", 0) or 0),
+                "ultima_compilacion": str(getattr(phase, "last_compilation_date", "") or ""),
+            }
+            phases_payload[phase.phase_key] = phase_dict
 
         active = self.get_active_phase()
+        active_sections = self.get_sections(active)
+        active_chapter = (
+            getattr(self, "active_chapter_key", None)
+            if getattr(self, "active_chapter_key", None) in active_sections
+            else (active_sections[0] if active_sections else "memoria")
+        )
+
         return {
             "proyecto": self.project_name,
             "fase_activa": self.active_phase_key,
@@ -1070,6 +1118,18 @@ class ProjectConfig:
                 k: list(v) for k, v in self.phase_chapters.items()
             },
             "etiquetas_capitulos": dict(self.section_labels),
+            "organizacion_visual": {
+                "orden_pestanas_fases": [p.phase_key for p in ordered_phases],
+                "capitulo_activo": active_chapter,
+                "orden_capitulos_fase_activa": self.get_main_sections(active),
+                "traer_estructura_al_crear_fase": bool(
+                    getattr(self, "copy_structure_on_new_phase", False)
+                ),
+            },
+            "historial_compilacion": {
+                "num_compilaciones": int(getattr(self, "compilation_count", 0) or 0),
+                "ultima_compilacion": str(getattr(self, "last_compilation_date", "") or ""),
+            },
             "fases": phases_payload,
             # Claves de compatibilidad con la fase activa
             "opciones": {
@@ -1144,6 +1204,20 @@ class ProjectConfig:
                     if clean_list:
                         chapters_map[sanitize_section_key(str(pk))] = clean_list
 
+        vis_raw = data.get("organizacion_visual")
+        vis_dict = vis_raw if isinstance(vis_raw, dict) else {}
+        copy_on_new_phase = bool(vis_dict.get("traer_estructura_al_crear_fase", False))
+        active_chapter_key = (
+            sanitize_section_key(str(vis_dict["capitulo_activo"]))
+            if vis_dict.get("capitulo_activo")
+            else None
+        )
+
+        hist_raw = data.get("historial_compilacion")
+        hist_dict = hist_raw if isinstance(hist_raw, dict) else {}
+        project_comp_count = int(hist_dict.get("num_compilaciones", 0) or 0)
+        project_last_comp = str(hist_dict.get("ultima_compilacion", "") or "")
+
         loaded_phases: List[PhaseCompilation] = []
         raw_phases = data.get("fases")
 
@@ -1152,9 +1226,24 @@ class ProjectConfig:
                 if not isinstance(p_data, dict):
                     continue
                 p_key = sanitize_section_key(str(p_key_raw))
-                p_title = str(p_data.get("titulo") or self.DEFAULT_PHASE_TITLES.get(p_key) or p_key.replace("_", " ").title())
+                p_title = str(
+                    p_data.get("titulo")
+                    or self.DEFAULT_PHASE_TITLES.get(p_key)
+                    or p_key.replace("_", " ").title()
+                )
                 p_docs = self._parse_section_docs(p_data.get("documentos", {}), base_dir=base_dir)
+
+                cap_order = p_data.get("orden_capitulos")
+                if isinstance(cap_order, list) and cap_order:
+                    p_docs = self._apply_section_order_to_docs(
+                        p_docs,
+                        [sanitize_section_key(str(c)) for c in cap_order if c]
+                    )
+
                 opts = p_data.get("opciones", {})
+                p_hist_raw = p_data.get("historial_compilacion")
+                p_hist = p_hist_raw if isinstance(p_hist_raw, dict) else {}
+
                 phase_obj = PhaseCompilation(
                     phase_key=p_key,
                     phase_title=p_title,
@@ -1166,6 +1255,12 @@ class ProjectConfig:
                     add_page_numbers=opts.get("numeracion_paginas", False),
                     pdf_metadata=PdfMetadataConfig.from_dict(opts.get("metadatos")),
                 )
+                phase_obj.is_custom = bool(
+                    p_data.get("es_personalizada", p_key not in self.DEFAULT_PHASE_TITLES)
+                )
+                phase_obj.compilation_count = int(p_hist.get("num_compilaciones", 0) or 0)
+                phase_obj.last_compilation_date = str(p_hist.get("ultima_compilacion", "") or "")
+
                 self._normalize_order(phase_obj)
                 loaded_phases.append(phase_obj)
                 if p_key not in chapters_map:
@@ -1190,6 +1285,9 @@ class ProjectConfig:
                 add_page_numbers=opts.get("numeracion_paginas", False),
                 pdf_metadata=PdfMetadataConfig.from_dict(opts.get("metadatos")),
             )
+            phase_obj.is_custom = active_key not in self.DEFAULT_PHASE_TITLES
+            phase_obj.compilation_count = project_comp_count
+            phase_obj.last_compilation_date = project_last_comp
             self._normalize_order(phase_obj)
             loaded_phases.append(phase_obj)
             main_secs = [k for k in phase_obj.documentos.keys() if k != self.ATTACHMENTS_SECTION]
@@ -1199,11 +1297,23 @@ class ProjectConfig:
         if not loaded_phases:
             raise ValueError("No se encontraron fases válidas en el archivo JSON.")
 
+        raw_tab_order = vis_dict.get("orden_pestanas_fases")
+        if isinstance(raw_tab_order, list) and raw_tab_order:
+            clean_tab_order = [sanitize_section_key(str(k)) for k in raw_tab_order if k]
+            p_map = {p.phase_key: p for p in loaded_phases}
+            reordered_phases = [p_map[k] for k in clean_tab_order if k in p_map]
+            for p in loaded_phases:
+                if p not in reordered_phases:
+                    reordered_phases.append(p)
+            loaded_phases = reordered_phases
+        else:
+            clean_tab_order = [p.phase_key for p in loaded_phases]
+
         desired_active = sanitize_section_key(str(data.get("fase_activa", loaded_phases[0].phase_key)))
         valid_keys = {p.phase_key for p in loaded_phases}
         active_phase_key = desired_active if desired_active in valid_keys else loaded_phases[0].phase_key
 
-        return LoadedJsonBundle(
+        bundle = LoadedJsonBundle(
             config_file_path=target,
             project_name=project_name,
             phases=loaded_phases,
@@ -1211,6 +1321,12 @@ class ProjectConfig:
             section_labels=labels,
             active_phase_key=active_phase_key,
         )
+        setattr(bundle, "copy_structure_on_new_phase", copy_on_new_phase)
+        setattr(bundle, "phase_tab_order", clean_tab_order)
+        setattr(bundle, "active_chapter_key", active_chapter_key)
+        setattr(bundle, "compilation_count", project_comp_count)
+        setattr(bundle, "last_compilation_date", project_last_comp)
+        return bundle
 
     def apply_loaded_json_bundle(
         self,
@@ -1218,8 +1334,9 @@ class ProjectConfig:
         plan: StructureMigrationPlan
     ) -> None:
         """
-        Aplica la configuración JSON y migra los documentos existentes de la fase activa
-        respetando `adjuntos` y el plan de similitud/migración.
+        Aplica la configuración JSON, restaura organización visual e historial de
+        compilación y migra los documentos existentes de la fase activa respetando
+        `adjuntos` y el plan de similitud/migración.
         """
         prev_docs = copy.deepcopy(self.get_active_phase().documentos)
         self.project_name = bundle.project_name
@@ -1227,6 +1344,41 @@ class ProjectConfig:
         self.phase_chapters = {k: list(v) for k, v in bundle.phase_chapters_map.items()}
         self.phases = copy.deepcopy(bundle.phases)
         self.active_phase_key = bundle.active_phase_key
+
+        # Transferir organización visual e historial de compilación desde LoadedJsonBundle
+        self.copy_structure_on_new_phase = bool(
+            getattr(bundle, "copy_structure_on_new_phase", False)
+        )
+        raw_tab_order = getattr(bundle, "phase_tab_order", None)
+        if isinstance(raw_tab_order, list) and raw_tab_order:
+            self.phase_tab_order = [
+                sanitize_section_key(str(k)) for k in raw_tab_order if k
+            ]
+        else:
+            self.phase_tab_order = [p.phase_key for p in self.phases]
+
+        self.active_chapter_key = getattr(bundle, "active_chapter_key", None)
+        self.compilation_count = int(getattr(bundle, "compilation_count", 0) or 0)
+        self.last_compilation_date = str(getattr(bundle, "last_compilation_date", "") or "")
+
+        bundle_phase_map = {p.phase_key: p for p in bundle.phases}
+        for phase in self.phases:
+            src_phase = bundle_phase_map.get(phase.phase_key)
+            phase.is_custom = bool(
+                getattr(
+                    src_phase if src_phase is not None else phase,
+                    "is_custom",
+                    phase.phase_key not in self.DEFAULT_PHASE_TITLES
+                )
+            )
+            phase.compilation_count = int(
+                getattr(src_phase if src_phase is not None else phase, "compilation_count", 0) or 0
+            )
+            phase.last_compilation_date = str(
+                getattr(src_phase if src_phase is not None else phase, "last_compilation_date", "") or ""
+            )
+
+        self.phases = self._get_phases_in_visual_order()
 
         target_phase = self.get_active_phase()
         # Si la fase activa cargada no tenía documentos propios y había documentos previos, migrarlos
@@ -1248,7 +1400,9 @@ class ProjectConfig:
         if not target_phase.documentos.get(self.ATTACHMENTS_SECTION) and prev_adj:
             target_phase.documentos[self.ATTACHMENTS_SECTION] = copy.deepcopy(prev_adj)
 
-        self._normalize_order(target_phase)
+        for phase in self.phases:
+            self._normalize_order(phase)
+
         self.config_file_path = bundle.config_file_path
         LOGGER.info("Configuración JSON aplicada (%d fase(s)).", len(self.phases))
 
@@ -1831,23 +1985,59 @@ class PhaseChaptersDialog(QDialog):
 
 class PhaseTabBar(QTabBar):
     """
-    Barra de pestañas de fases con una pestaña '+' fija al final para añadir fases
-    y cierre de pestañas adicionales cuando existe más de una fase.
+    Barra de pestañas de fases con una pestaña '+' fija al final para añadir fases,
+    reordenación por arrastre sin perder el foco y apertura del menú con clic izquierdo o derecho.
     """
     add_phase_requested = Signal(QPoint)
     phase_selected = Signal(str)
     close_phase_requested = Signal(str)
+    tabBarDoubleClicked = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setExpanding(False)
-        self.setMovable(False)
+        self.setMovable(True)
         self.setTabsClosable(True)
+        self._plus_index: int = -1
+        self._last_valid_index: int = 0
+        self._adjusting_plus: bool = False
+
         self.currentChanged.connect(self._on_current_changed)
         self.tabCloseRequested.connect(self._on_tab_close_requested)
-        self._plus_index: int = -1
+        self.tabMoved.connect(self._on_tab_moved)
+
+    def _find_plus_index(self) -> int:
+        for idx in range(self.count()):
+            if self.tabData(idx) == "__ADD_PHASE__":
+                self._plus_index = idx
+                return idx
+        self._plus_index = -1
+        return -1
+
+    def _ensure_plus_at_end(self) -> None:
+        if self._adjusting_plus:
+            return
+        plus_idx = self._find_plus_index()
+        last_idx = self.count() - 1
+        if plus_idx != -1 and plus_idx != last_idx:
+            self._adjusting_plus = True
+            self.blockSignals(True)
+            self.moveTab(plus_idx, last_idx)
+            self._plus_index = last_idx
+            self.blockSignals(False)
+            self._adjusting_plus = False
+
+    def _restore_valid_selection(self) -> None:
+        plus_idx = self._find_plus_index()
+        if self.currentIndex() == plus_idx or self.currentIndex() < 0:
+            target = min(max(0, self._last_valid_index), max(0, self.count() - 2))
+            if target != plus_idx and 0 <= target < self.count():
+                self.blockSignals(True)
+                self.setCurrentIndex(target)
+                self.blockSignals(False)
 
     def rebuild_tabs(self, phases: List[PhaseCompilation], active_phase_key: str) -> None:
+        self._adjusting_plus = True
         self.blockSignals(True)
         while self.count() > 0:
             self.removeTab(0)
@@ -1858,7 +2048,6 @@ class PhaseTabBar(QTabBar):
             self.setTabData(idx, phase.phase_key)
             if phase.phase_key == active_phase_key:
                 active_tab_idx = idx
-            # Ocultar botón de cerrar en la pestaña '+' o si solo hay una fase
             if len(phases) <= 1:
                 self.setTabButton(idx, QTabBar.ButtonPosition.RightSide, None)
 
@@ -1868,31 +2057,66 @@ class PhaseTabBar(QTabBar):
         self.setTabToolTip(plus_idx, "Añadir nueva fase documental...")
         self.setTabButton(plus_idx, QTabBar.ButtonPosition.RightSide, None)
 
+        self._last_valid_index = active_tab_idx
         self.setCurrentIndex(active_tab_idx)
         self.blockSignals(False)
+        self._adjusting_plus = False
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            idx = self.tabAt(event.position().toPoint())
-            if idx == self._plus_index:
-                rect = self.tabRect(idx)
-                pos_global = self.mapToGlobal(QPoint(rect.left(), rect.bottom()))
-                self.add_phase_requested.emit(pos_global)
+        pos = event.position().toPoint()
+        idx = self.tabAt(pos)
+        plus_idx = self._find_plus_index()
+
+        if idx == plus_idx and plus_idx != -1:
+            if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+                rect = self.tabRect(plus_idx)
+                anchor = pos if event.button() == Qt.MouseButton.RightButton else QPoint(rect.left(), rect.bottom())
+                self.add_phase_requested.emit(self.mapToGlobal(anchor))
+                self._restore_valid_selection()
                 event.accept()
                 return
+
+        if event.button() == Qt.MouseButton.LeftButton and idx >= 0:
+            self._last_valid_index = idx
+
         super().mousePressEvent(event)
+        self._restore_valid_selection()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx = self.tabAt(event.position().toPoint())
+            plus_idx = self._find_plus_index()
+            if idx >= 0 and idx != plus_idx:
+                self._last_valid_index = idx
+                self.tabBarDoubleClicked.emit(idx)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def _on_tab_moved(self, _from_idx: int, _to_idx: int) -> None:
+        if self._adjusting_plus:
+            return
+        self._ensure_plus_at_end()
+        current_idx = self.currentIndex()
+        plus_idx = self._find_plus_index()
+        if current_idx >= 0 and current_idx != plus_idx:
+            self._last_valid_index = current_idx
 
     def _on_current_changed(self, index: int):
-        if index < 0 or index == self._plus_index:
-            if self._plus_index > 0:
-                self.setCurrentIndex(0)
+        if self._adjusting_plus or index < 0:
             return
+        plus_idx = self._find_plus_index()
+        if index == plus_idx:
+            self._restore_valid_selection()
+            return
+        self._last_valid_index = index
         key = self.tabData(index)
         if key and key != "__ADD_PHASE__":
             self.phase_selected.emit(str(key))
 
     def _on_tab_close_requested(self, index: int):
-        if index < 0 or index == self._plus_index:
+        plus_idx = self._find_plus_index()
+        if index < 0 or index == plus_idx:
             return
         key = self.tabData(index)
         if key and key != "__ADD_PHASE__":
@@ -2234,6 +2458,45 @@ class PreviewDialog(QDialog):
 # 5. VENTANA PRINCIPAL DASHBOARD (APCMainWindow)
 # ==============================================================================
 
+class QIconProvider:
+    """
+    Proveedor de iconos SVG para la aplicación.
+
+    Permite generar objetos QIcon directamente desde
+    contenido SVG almacenado como cadenas de texto.
+    """
+    MAIN_WINDOW_ICON = """
+<svg width="800px" height="800px" viewBox="0 0 36 36" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" aria-hidden="true" role="img" class="iconify iconify--twemoji" preserveAspectRatio="xMidYMid meet"><path fill="#C6E5B3" d="M36 22c0 7.456-8.059 12-18 12S0 29.456 0 22S8.059 7 18 7s18 7.544 18 15z"></path><path fill="#77B255" d="M31.755 12.676A5.986 5.986 0 0 0 34 8a6 6 0 0 0-11.851-1.315A11.785 11.785 0 0 0 18 5.927c-1.465 0-2.861.275-4.149.758A6 6 0 0 0 2 8c0 1.891.877 3.576 2.245 4.676C1.6 15.356 0 18.685 0 22c0 7.456 8.059 1 18 1s18 6.456 18-1c0-3.315-1.6-6.644-4.245-9.324z"></path><circle fill="#FFF" cx="7.5" cy="7.5" r="3.5"></circle><circle fill="#292F33" cx="7.5" cy="7.5" r="1.5"></circle><circle fill="#FFF" cx="28.5" cy="7.5" r="3.5"></circle><circle fill="#292F33" cx="28.5" cy="7.5" r="1.5"></circle><circle fill="#5C913B" cx="14" cy="20" r="1"></circle><circle fill="#5C913B" cx="22" cy="20" r="1"></circle></svg>
+    """
+    
+    @staticmethod
+    def _svg_to_icon(svg_content: str) -> QIcon:
+        """
+        Convierte una cadena SVG en un QIcon.
+        """
+        renderer = QSvgRenderer(
+            QByteArray(svg_content.encode("utf-8"))
+        )
+
+        if not renderer.isValid():
+            raise ValueError("El contenido SVG no es válido.")
+
+        pixmap = QPixmap(256, 256)
+        pixmap.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(pixmap)
+        renderer.render(painter)
+        painter.end()
+
+        return QIcon(pixmap)
+
+    @classmethod
+    def getMainWindowIcon(cls) -> QIcon:
+        """
+        Devuelve el icono de la ventana principal.
+        """
+        return cls._svg_to_icon(cls.MAIN_WINDOW_ICON)
+
 DARK_DASHBOARD_QSS = """
 QMainWindow, QDialog {
     background-color: #16181d;
@@ -2496,20 +2759,47 @@ QStatusBar {
 
 
 class APCMainWindow(QMainWindow):
+    PREDEFINED_PHASE_KEYS = {
+        "anteproyecto": "Anteproyecto",
+        "proyecto_basico": "Proyecto Básico",
+        "proyecto_ejecucion": "Proyecto de Ejecución",
+    }
+
     def __init__(self, log_path: Path):
         super().__init__()
         self.log_path = log_path
         self.config = ProjectConfig()
+        self._ensure_config_extensions()
         self.current_section: str = self.config.get_sections()[0]
         self.worker: Optional[PDFCompilerWorker] = None
 
         self.setWindowTitle("CROAR - Compilador de Proyectos de Arquitectura")
+        self.setWindowIcon(QIconProvider.getMainWindowIcon())
         self.resize(1240, 780)
         self.setAcceptDrops(True)
 
         self._init_ui()
         self._refresh_all()
         LOGGER.info("Ventana principal inicializada correctamente.")
+
+    def _ensure_config_extensions(self) -> None:
+        """Garantiza atributos de organización visual y trazabilidad de compilación en ProjectConfig."""
+        if not hasattr(self.config, "copy_structure_on_new_phase"):
+            self.config.copy_structure_on_new_phase = False
+        if not hasattr(self.config, "compilation_count"):
+            self.config.compilation_count = 0
+        if not hasattr(self.config, "last_compilation_date"):
+            self.config.last_compilation_date = ""
+        if not hasattr(self.config, "phase_tab_order"):
+            self.config.phase_tab_order = [p.phase_key for p in self.config.phases]
+
+        for phase in self.config.phases:
+            if not hasattr(phase, "compilation_count"):
+                phase.compilation_count = 0
+            if not hasattr(phase, "last_compilation_date"):
+                phase.last_compilation_date = ""
+            if not hasattr(phase, "is_custom"):
+                phase.is_custom = phase.phase_key not in self.PREDEFINED_PHASE_KEYS
 
     def _is_attachments_section(self, sec: Optional[str] = None) -> bool:
         target = sec if sec is not None else self.current_section
@@ -2525,9 +2815,15 @@ class APCMainWindow(QMainWindow):
         root_layout.setSpacing(10)
 
         self.phase_tab_bar = PhaseTabBar()
+        self.phase_tab_bar.setMovable(True)
+        self.phase_tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.phase_tab_bar.add_phase_requested.connect(self._show_add_phase_menu)
         self.phase_tab_bar.phase_selected.connect(self._on_phase_tab_selected)
         self.phase_tab_bar.close_phase_requested.connect(self._on_close_phase_requested)
+        self.phase_tab_bar.customContextMenuRequested.connect(self._on_phase_tab_context_menu)
+        self.phase_tab_bar.tabBarDoubleClicked.connect(self._on_phase_tab_double_clicked)
+        if hasattr(self.phase_tab_bar, "tabMoved"):
+            self.phase_tab_bar.tabMoved.connect(self._on_phase_tab_moved)
         root_layout.addWidget(self.phase_tab_bar)
 
         kpi_layout = QHBoxLayout()
@@ -2537,11 +2833,13 @@ class APCMainWindow(QMainWindow):
         self.kpi_sections = self._make_kpi_card("CAPÍTULOS / SECCIONES", str(len(self.config.get_main_sections())))
         self.kpi_files = self._make_kpi_card("ACTIVOS / EXCLUIDOS", "0 / 0")
         self.kpi_pages = self._make_kpi_card("PÁGINAS A COMPILAR", "0")
+        self.kpi_compilations = self._make_kpi_card("COMPILACIONES / ÚLTIMA", "0  •  —")
 
         kpi_layout.addWidget(self.kpi_project, stretch=2)
         kpi_layout.addWidget(self.kpi_sections, stretch=1)
         kpi_layout.addWidget(self.kpi_files, stretch=1)
         kpi_layout.addWidget(self.kpi_pages, stretch=1)
+        kpi_layout.addWidget(self.kpi_compilations, stretch=2)
         root_layout.addLayout(kpi_layout)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -2626,6 +2924,9 @@ class APCMainWindow(QMainWindow):
         self.btn_settings.setToolTip("Configuración")
         self.btn_settings.clicked.connect(self._show_pdf_settings_menu)
 
+        self.lbl_compile_history = QLabel("Compilaciones: 0 | Última: —")
+        self.lbl_compile_history.setStyleSheet("color: #94a3b8; font-size: 12px;")
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
         self.progress_bar.setFixedWidth(220)
@@ -2636,6 +2937,7 @@ class APCMainWindow(QMainWindow):
         self.btn_compile.clicked.connect(self._action_compile_pdf)
 
         footer_layout.addWidget(self.btn_settings)
+        footer_layout.addWidget(self.lbl_compile_history)
         footer_layout.addStretch()
         footer_layout.addWidget(self.progress_bar)
         footer_layout.addWidget(self.btn_compile)
@@ -2647,26 +2949,131 @@ class APCMainWindow(QMainWindow):
 
     # --- Gestión de pestañas de fase ---
 
+    def _keep_plus_tab_last(self) -> None:
+        """Asegura que la pestaña '+' permanezca siempre al final y sin robar la selección."""
+        plus_idx = -1
+        for idx in range(self.phase_tab_bar.count()):
+            if self.phase_tab_bar.tabData(idx) == "__ADD_PHASE__":
+                plus_idx = idx
+                break
+
+        last_idx = self.phase_tab_bar.count() - 1
+        if plus_idx != -1 and plus_idx != last_idx and hasattr(self.phase_tab_bar, "moveTab"):
+            self.phase_tab_bar.blockSignals(True)
+            self.phase_tab_bar.moveTab(plus_idx, last_idx)
+            self.phase_tab_bar.blockSignals(False)
+
+        active_idx = -1
+        for idx in range(self.phase_tab_bar.count()):
+            if self.phase_tab_bar.tabData(idx) == self.config.active_phase_key:
+                active_idx = idx
+                break
+
+        if active_idx != -1 and self.phase_tab_bar.currentIndex() != active_idx:
+            self.phase_tab_bar.blockSignals(True)
+            self.phase_tab_bar.setCurrentIndex(active_idx)
+            self.phase_tab_bar.blockSignals(False)
+
+    def _sync_phase_order_from_tab_bar(self) -> None:
+        self._keep_plus_tab_last()
+        ordered_keys: List[str] = []
+        for idx in range(self.phase_tab_bar.count()):
+            key = self.phase_tab_bar.tabData(idx)
+            if key and key != "__ADD_PHASE__":
+                ordered_keys.append(str(key))
+
+        if not ordered_keys:
+            return
+
+        self.config.phase_tab_order = list(ordered_keys)
+        phase_map = {p.phase_key: p for p in self.config.phases}
+        reordered = [phase_map[k] for k in ordered_keys if k in phase_map]
+        for p in self.config.phases:
+            if p.phase_key not in ordered_keys:
+                reordered.append(p)
+        self.config.phases = reordered
+
+    def _on_phase_tab_moved(self, _from_idx: int, _to_idx: int) -> None:
+        self._sync_phase_order_from_tab_bar()
+        self.status_bar.showMessage("Orden de pestañas de fase actualizado.")
+
+    def _set_current_section(self, section_key: Optional[str], phase: Optional[PhaseCompilation] = None) -> str:
+        """
+        Establece `self.current_section` de forma segura dentro de la fase indicada
+        (o la fase activa) y sincroniza `self.config.active_chapter_key`.
+        """
+        target_phase = phase if phase is not None else self.config.get_active_phase()
+        valid_sections = self.config.get_sections(target_phase)
+
+        if section_key and section_key in valid_sections:
+            chosen = section_key
+        elif self.current_section in valid_sections:
+            chosen = self.current_section
+        elif valid_sections:
+            chosen = valid_sections[0]
+        else:
+            chosen = "memoria"
+
+        self.current_section = chosen
+        self.config.active_chapter_key = chosen
+        return chosen
+
     def _show_add_phase_menu(self, global_pos: QPoint):
+        self._keep_plus_tab_last()
         menu = QMenu(self)
         act_ante = menu.addAction("Anteproyecto")
-        act_ante.triggered.connect(lambda: self._create_phase_and_select("anteproyecto", "Anteproyecto"))
+        act_ante.triggered.connect(lambda: self._create_phase_and_select("anteproyecto", "Anteproyecto", is_custom=False))
 
         act_basico = menu.addAction("Proyecto Básico")
-        act_basico.triggered.connect(lambda: self._create_phase_and_select("proyecto_basico", "Proyecto Básico"))
+        act_basico.triggered.connect(lambda: self._create_phase_and_select("proyecto_basico", "Proyecto Básico", is_custom=False))
 
         act_ejec = menu.addAction("Proyecto de Ejecución")
-        act_ejec.triggered.connect(lambda: self._create_phase_and_select("proyecto_ejecucion", "Proyecto de Ejecución"))
+        act_ejec.triggered.connect(lambda: self._create_phase_and_select("proyecto_ejecucion", "Proyecto de Ejecución", is_custom=False))
 
         menu.addSeparator()
         act_custom = menu.addAction("Otra fase...")
         act_custom.triggered.connect(self._action_create_custom_phase)
 
         menu.exec(global_pos)
+        self._keep_plus_tab_last()
 
-    def _create_phase_and_select(self, phase_key: str, phase_title: str):
+    def _copy_phase_structure_and_docs(self, source_phase: PhaseCompilation, target_phase: PhaseCompilation) -> None:
+        """Copia capítulos principales y documentos desde una fase origen manteniendo 'adjuntos' aislado."""
+        att_key = self.config.ATTACHMENTS_SECTION
+        target_adj = copy.deepcopy(target_phase.documentos.get(att_key, []))
+        new_docs: Dict[str, List[DocumentItem]] = {}
+
+        for sec, items in source_phase.documentos.items():
+            if sec == att_key:
+                continue
+            self.config.register_section_label(sec, self.config.get_section_label(sec))
+            new_docs[sec] = copy.deepcopy(items)
+
+        for sec in self.config.get_phase_minimum_chapters(target_phase.phase_key):
+            if sec not in new_docs:
+                new_docs[sec] = []
+
+        new_docs[att_key] = target_adj
+        target_phase.documentos = new_docs
+        self.config._normalize_order(target_phase)
+
+    def _create_phase_and_select(self, phase_key: str, phase_title: str, is_custom: bool = False):
+        source_phase = self.config.get_active_phase()
         created = self.config.create_phase(phase_key, phase_title)
         if created:
+            if not hasattr(created, "is_custom"):
+                created.is_custom = is_custom
+            else:
+                created.is_custom = is_custom
+            if not hasattr(created, "compilation_count"):
+                created.compilation_count = 0
+            if not hasattr(created, "last_compilation_date"):
+                created.last_compilation_date = ""
+
+            if bool(getattr(self.config, "copy_structure_on_new_phase", False)) and source_phase is not created:
+                self._copy_phase_structure_and_docs(source_phase, created)
+
+            self._sync_phase_order_from_tab_bar()
             secs = self.config.get_sections(created)
             self.current_section = secs[0] if secs else "memoria"
             self._refresh_all()
@@ -2678,18 +3085,22 @@ class APCMainWindow(QMainWindow):
         )
         if ok and title.strip():
             key = sanitize_section_key(title)
-            self._create_phase_and_select(key, title.strip())
+            self._create_phase_and_select(key, title.strip(), is_custom=True)
 
     def _on_phase_tab_selected(self, phase_key: str):
+        if phase_key == "__ADD_PHASE__":
+            self._keep_plus_tab_last()
+            return
         if phase_key and phase_key != self.config.active_phase_key:
             self.config.active_phase_key = phase_key
-            secs = self.config.get_sections()
-            if self.current_section not in secs and secs:
-                self.current_section = secs[0]
+            self._set_current_section(self.current_section)
             self._refresh_all()
             self.status_bar.showMessage(f"Fase activa: {self.config.get_active_phase().phase_title}.")
 
     def _on_close_phase_requested(self, phase_key: str):
+        if phase_key == "__ADD_PHASE__":
+            self._keep_plus_tab_last()
+            return
         phase = self.config.get_phase_by_key(phase_key)
         if not phase or len(self.config.phases) <= 1:
             return
@@ -2700,11 +3111,164 @@ class APCMainWindow(QMainWindow):
         )
         if reply == QMessageBox.StandardButton.Yes:
             if self.config.remove_phase(phase_key):
+                self.config.phase_tab_order = [p.phase_key for p in self.config.phases]
                 secs = self.config.get_sections()
                 if self.current_section not in secs and secs:
                     self.current_section = secs[0]
                 self._refresh_all()
                 self.status_bar.showMessage(f"Fase '{phase.phase_title}' cerrada.")
+
+    def _get_phase_key_at_pos(self, pos: QPoint) -> Optional[str]:
+        idx = self.phase_tab_bar.tabAt(pos)
+        if idx < 0:
+            return None
+        key = self.phase_tab_bar.tabData(idx)
+        if not key or key == "__ADD_PHASE__":
+            return None
+        return str(key)
+
+    def _is_custom_phase(self, phase: PhaseCompilation) -> bool:
+        if hasattr(phase, "is_custom"):
+            return bool(phase.is_custom)
+        return phase.phase_key not in self.PREDEFINED_PHASE_KEYS
+
+    def _on_phase_tab_context_menu(self, pos: QPoint):
+        idx = self.phase_tab_bar.tabAt(pos)
+        if idx >= 0 and self.phase_tab_bar.tabData(idx) == "__ADD_PHASE__":
+            global_pos = self.phase_tab_bar.mapToGlobal(pos)
+            self._show_add_phase_menu(global_pos)
+            return
+
+        phase_key = self._get_phase_key_at_pos(pos)
+        if not phase_key:
+            return
+        phase = self.config.get_phase_by_key(phase_key)
+        if not phase:
+            return
+
+        self.config.active_phase_key = phase_key
+        self._refresh_all()
+
+        menu = QMenu(self)
+        is_custom = self._is_custom_phase(phase)
+
+        if is_custom:
+            act_rename = menu.addAction("✏️ Renombrar fase...")
+            act_rename.triggered.connect(lambda: self._action_rename_custom_phase(phase))
+
+        change_menu = menu.addMenu("🔄 Cambiar tipo de fase")
+        for p_key, p_title in self.PREDEFINED_PHASE_KEYS.items():
+            act_t = change_menu.addAction(p_title)
+            act_t.setEnabled(p_key != phase.phase_key)
+            act_t.triggered.connect(
+                lambda checked=False, pk=p_key, pt=p_title: self._action_change_phase_type(phase, pk, pt)
+            )
+
+        if len(self.config.phases) > 1:
+            menu.addSeparator()
+            act_close = menu.addAction("✖ Cerrar fase")
+            act_close.triggered.connect(lambda: self._on_close_phase_requested(phase.phase_key))
+
+        menu.exec(self.phase_tab_bar.mapToGlobal(pos))
+
+    def _on_phase_tab_double_clicked(self, index: int):
+        if index < 0:
+            return
+        key = self.phase_tab_bar.tabData(index)
+        if not key or key == "__ADD_PHASE__":
+            return
+        phase = self.config.get_phase_by_key(str(key))
+        if not phase:
+            return
+
+        self.config.active_phase_key = phase.phase_key
+        self._refresh_all()
+
+        if self._is_custom_phase(phase):
+            self._action_rename_custom_phase(phase)
+        else:
+            self._action_prompt_change_predefined_phase(phase)
+
+    def _action_rename_custom_phase(self, phase: PhaseCompilation):
+        if not self._is_custom_phase(phase):
+            return
+        new_title, ok = QInputDialog.getText(
+            self,
+            "Renombrar Fase",
+            f"Nuevo nombre para la fase '{phase.phase_title}':",
+            text=phase.phase_title
+        )
+        if ok and new_title.strip():
+            phase.phase_title = new_title.strip()
+            self._refresh_all()
+            self.status_bar.showMessage(f"Fase renombrada a '{phase.phase_title}'.")
+
+    def _action_prompt_change_predefined_phase(self, phase: PhaseCompilation):
+        options = [title for key, title in self.PREDEFINED_PHASE_KEYS.items() if key != phase.phase_key]
+        if not options:
+            return
+        chosen, ok = QInputDialog.getItem(
+            self,
+            "Cambiar Fase",
+            f"Seleccione la nueva fase para '{phase.phase_title}':",
+            options,
+            0,
+            False
+        )
+        if ok and chosen:
+            for key, title in self.PREDEFINED_PHASE_KEYS.items():
+                if title == chosen:
+                    self._action_change_phase_type(phase, key, title)
+                    break
+
+    def _action_change_phase_type(self, phase: PhaseCompilation, new_key: str, new_title: str):
+        if new_key == phase.phase_key:
+            return
+
+        old_key = phase.phase_key
+        existing_keys = {p.phase_key for p in self.config.phases if p is not phase}
+        candidate_key = new_key
+        suffix = 2
+        while candidate_key in existing_keys:
+            candidate_key = f"{new_key}_{suffix}"
+            suffix += 1
+
+        target_sections = list(self.config.get_phase_minimum_chapters(new_key))
+        for sec in self.config.get_main_sections(phase):
+            if sec not in target_sections:
+                target_sections.append(sec)
+
+        plan = self.config.plan_structure_migration(target_sections, phase)
+        if plan.has_differences:
+            authorized = self._confirm_structure_migration_dialog(
+                plan=plan,
+                accept_label="Cambiar fase",
+                reject_label="Cancelar cambio",
+                context_intro=(
+                    f"Al cambiar de '{phase.phase_title}' a '{new_title}', "
+                    "los capítulos difieren de la estructura actual."
+                )
+            )
+            if not authorized:
+                self.status_bar.showMessage("Cambio de fase cancelado.")
+                return
+
+        phase.phase_key = candidate_key
+        phase.phase_title = new_title
+        phase.is_custom = False
+        if candidate_key not in self.config.phase_chapters:
+            self.config.phase_chapters[candidate_key] = list(self.config.get_phase_minimum_chapters(new_key))
+
+        self.config.apply_structure_migration(plan, phase)
+        self.config.active_phase_key = candidate_key
+        self.config.phase_tab_order = [
+            candidate_key if k == old_key else k for k in self.config.phase_tab_order
+        ]
+        if self.current_section not in phase.documentos:
+            self.current_section = plan.first_target_section
+
+        self._refresh_all()
+        self.status_bar.showMessage(f"Fase cambiada a '{phase.phase_title}'.")
 
     # --- Menú de configuración (botón engranaje) ---
 
@@ -2750,6 +3314,12 @@ class APCMainWindow(QMainWindow):
         act_numbers.toggled.connect(self._on_toggle_page_numbers)
         menu.addAction(act_numbers)
 
+        act_bring_struct = QAction("Al crear nueva fase, traer estructura de archivos", menu)
+        act_bring_struct.setCheckable(True)
+        act_bring_struct.setChecked(bool(getattr(self.config, "copy_structure_on_new_phase", False)))
+        act_bring_struct.toggled.connect(self._on_toggle_copy_structure_on_new_phase)
+        menu.addAction(act_bring_struct)
+
         menu.addSeparator()
 
         act_phase_chapters = QAction("Capítulos por fase...", menu)
@@ -2764,6 +3334,13 @@ class APCMainWindow(QMainWindow):
         menu_size = menu.sizeHint()
         target_pos = QPoint(btn_top_left.x(), btn_top_left.y() - menu_size.height())
         menu.exec(target_pos)
+
+    def _on_toggle_copy_structure_on_new_phase(self, checked: bool):
+        self.config.copy_structure_on_new_phase = bool(checked)
+        estado = "activada" if checked else "desactivada"
+        self.status_bar.showMessage(
+            f"Opción 'Al crear nueva fase, traer estructura de archivos' {estado}."
+        )
 
     def _action_configure_phase_chapters(self):
         dlg = PhaseChaptersDialog(self.config, self.config.active_phase_key, self)
@@ -2878,11 +3455,39 @@ class APCMainWindow(QMainWindow):
         lay.addWidget(lbl_v)
         return card
 
+    def _apply_ordered_phases_from_config(self) -> None:
+        tab_order = getattr(self.config, "phase_tab_order", None)
+        if not isinstance(tab_order, list) or not tab_order:
+            return
+        phase_map = {p.phase_key: p for p in self.config.phases}
+        ordered = [phase_map[k] for k in tab_order if k in phase_map]
+        for p in self.config.phases:
+            if p.phase_key not in tab_order:
+                ordered.append(p)
+        if ordered:
+            self.config.phases = ordered
+
     def _refresh_all(self):
+        self._ensure_config_extensions()
+        self._apply_ordered_phases_from_config()
         self.phase_tab_bar.rebuild_tabs(self.config.phases, self.config.active_phase_key)
+        self._keep_plus_tab_last()
         self._refresh_tree()
         self._refresh_stack()
         self._refresh_kpis()
+
+    def _format_compilation_summary(self) -> Tuple[str, str]:
+        active_phase = self.config.get_active_phase()
+        p_count = int(getattr(active_phase, "compilation_count", 0) or 0)
+        p_date = str(getattr(active_phase, "last_compilation_date", "") or "").strip()
+        g_count = int(getattr(self.config, "compilation_count", 0) or 0)
+        g_date = str(getattr(self.config, "last_compilation_date", "") or "").strip()
+
+        count_display = p_count if p_count > 0 else g_count
+        date_display = p_date or g_date or "—"
+        kpi_text = f"{count_display}  •  {date_display}"
+        footer_text = f"Compilaciones: {count_display} (Total proyecto: {g_count}) | Última: {date_display}"
+        return kpi_text, footer_text
 
     def _refresh_kpis(self):
         active_files, total_pages, errors, excluded_files = self.config.get_summary_stats()
@@ -2890,6 +3495,10 @@ class APCMainWindow(QMainWindow):
         self.kpi_sections.value_label.setText(str(len(self.config.get_main_sections())))
         self.kpi_files.value_label.setText(f"{active_files} / {excluded_files}")
         self.kpi_pages.value_label.setText(str(total_pages))
+
+        kpi_comp, footer_comp = self._format_compilation_summary()
+        self.kpi_compilations.value_label.setText(kpi_comp)
+        self.lbl_compile_history.setText(footer_comp)
 
         if errors > 0:
             self.status_bar.showMessage(f"Atención: {errors} archivo(s) no localizado(s) en disco.")
@@ -3019,7 +3628,7 @@ class APCMainWindow(QMainWindow):
         if current:
             sec = current.data(0, Qt.ItemDataRole.UserRole)
             if sec and sec != self.current_section:
-                self.current_section = sec
+                self._set_current_section(str(sec))
                 self._refresh_stack()
 
     def _on_rows_reordered(self, old_idx: int, new_idx: int):
@@ -3542,6 +4151,7 @@ class APCMainWindow(QMainWindow):
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.config.reset_to_default()
+            self._ensure_config_extensions()
             secs = self.config.get_sections()
             self.current_section = secs[0] if secs else "memoria"
             self._refresh_all()
@@ -3554,6 +4164,111 @@ class APCMainWindow(QMainWindow):
         if ok and name.strip():
             self.config.project_name = name.strip()
             self._refresh_kpis()
+
+    def _persist_visual_and_compile_state_to_json(self, json_path: Path) -> None:
+        """Persiste en el JSON la organización visual, historial de compilación y opciones de fase."""
+        if not json_path.is_file():
+            return
+        try:
+            with json_path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+
+            self._sync_phase_order_from_tab_bar()
+            active_phase = self.config.get_active_phase()
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S") if "datetime" in globals() else ""
+
+            data["fase_activa"] = self.config.active_phase_key
+            data["organizacion_visual"] = {
+                "orden_pestanas_fases": [p.phase_key for p in self.config.phases],
+                "capitulo_activo": self.current_section,
+                "orden_capitulos_fase_activa": self.config.get_main_sections(active_phase),
+                "traer_estructura_al_crear_fase": bool(getattr(self.config, "copy_structure_on_new_phase", False)),
+            }
+            data["historial_compilacion"] = {
+                "num_compilaciones": int(getattr(self.config, "compilation_count", 0) or 0),
+                "ultima_compilacion": str(getattr(self.config, "last_compilation_date", "") or now_str),
+            }
+
+            fases_obj = data.get("fases")
+            if isinstance(fases_obj, dict):
+                for p in self.config.phases:
+                    if p.phase_key in fases_obj and isinstance(fases_obj[p.phase_key], dict):
+                        fases_obj[p.phase_key]["es_personalizada"] = self._is_custom_phase(p)
+                        fases_obj[p.phase_key]["orden_capitulos"] = self.config.get_main_sections(p)
+                        fases_obj[p.phase_key]["historial_compilacion"] = {
+                            "num_compilaciones": int(getattr(p, "compilation_count", 0) or 0),
+                            "ultima_compilacion": str(getattr(p, "last_compilation_date", "") or ""),
+                        }
+
+            with json_path.open("w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4, ensure_ascii=False)
+        except Exception as exc:
+            LOGGER.warning("No se pudo actualizar metadatos visuales/compilación en '%s': %s", json_path, exc)
+
+    def _restore_visual_and_compile_state_from_json(self, json_path: Path) -> None:
+        """Recupera desde el JSON la organización visual y el historial de compilación."""
+        self._ensure_config_extensions()
+        if not json_path.is_file():
+            return
+        try:
+            with json_path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+
+            vis = data.get("organizacion_visual")
+            if isinstance(vis, dict):
+                self.config.copy_structure_on_new_phase = bool(
+                    vis.get("traer_estructura_al_crear_fase", False)
+                )
+                tab_order = vis.get("orden_pestanas_fases")
+                if isinstance(tab_order, list) and tab_order:
+                    self.config.phase_tab_order = [sanitize_section_key(str(k)) for k in tab_order if k]
+                    self._apply_ordered_phases_from_config()
+
+                active_cap = vis.get("capitulo_activo")
+                if isinstance(active_cap, str) and active_cap in self.config.documentos:
+                    self.current_section = active_cap
+
+            hist = data.get("historial_compilacion")
+            if isinstance(hist, dict):
+                self.config.compilation_count = int(hist.get("num_compilaciones", 0) or 0)
+                self.config.last_compilation_date = str(hist.get("ultima_compilacion", "") or "")
+
+            fases_obj = data.get("fases")
+            if isinstance(fases_obj, dict):
+                for p in self.config.phases:
+                    p_raw = fases_obj.get(p.phase_key)
+                    if isinstance(p_raw, dict):
+                        if "es_personalizada" in p_raw:
+                            p.is_custom = bool(p_raw["es_personalizada"])
+                        p_hist = p_raw.get("historial_compilacion")
+                        if isinstance(p_hist, dict):
+                            p.compilation_count = int(p_hist.get("num_compilaciones", 0) or 0)
+                            p.last_compilation_date = str(p_hist.get("ultima_compilacion", "") or "")
+                        p_cap_order = p_raw.get("orden_capitulos")
+                        if isinstance(p_cap_order, list) and p_cap_order:
+                            clean_order = [
+                                sanitize_section_key(str(s))
+                                for s in p_cap_order
+                                if sanitize_section_key(str(s)) in p.documentos
+                                and sanitize_section_key(str(s)) != self.config.ATTACHMENTS_SECTION
+                            ]
+                            if clean_order:
+                                att_key = self.config.ATTACHMENTS_SECTION
+                                adj = p.documentos.get(att_key, [])
+                                rebuilt: Dict[str, List[DocumentItem]] = {
+                                    s: p.documentos[s] for s in clean_order
+                                }
+                                for s, items in p.documentos.items():
+                                    if s not in rebuilt and s != att_key:
+                                        rebuilt[s] = items
+                                rebuilt[att_key] = adj
+                                p.documentos = rebuilt
+        except Exception as exc:
+            LOGGER.warning("No se pudo recuperar estado visual/compilación desde '%s': %s", json_path, exc)
 
     def _action_load_json(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -3595,9 +4310,12 @@ class APCMainWindow(QMainWindow):
                     return
 
             self.config.apply_loaded_json_bundle(bundle, plan)
+            self._restore_visual_and_compile_state_from_json(Path(path))
             secs = self.config.get_sections()
             if self.current_section not in secs and secs:
-                self.current_section = secs[0]
+                # self.current_section = secs[0]
+                preferred_cap = getattr(self.config, "active_chapter_key", None)
+                self._set_current_section(preferred_cap)
             self._refresh_all()
             self.status_bar.showMessage(f"Configuración cargada: {path}")
         except Exception as e:
@@ -3607,7 +4325,9 @@ class APCMainWindow(QMainWindow):
     def _action_save_json(self):
         if self.config.config_file_path:
             try:
-                self.config.save_to_file(str(self.config.config_file_path))
+                target = Path(self.config.config_file_path)
+                self.config.save_to_file(str(target))
+                self._persist_visual_and_compile_state_to_json(target)
                 self.status_bar.showMessage(f"Guardado en {self.config.config_file_path}")
             except Exception as e:
                 LOGGER.error("Error al guardar JSON:\n%s", traceback.format_exc())
@@ -3622,7 +4342,9 @@ class APCMainWindow(QMainWindow):
         )
         if path:
             try:
-                self.config.save_to_file(path)
+                target = Path(path)
+                self.config.save_to_file(str(target))
+                self._persist_visual_and_compile_state_to_json(target)
                 self.status_bar.showMessage(f"Configuración guardada en {path}")
             except Exception as e:
                 LOGGER.error("Error al guardar JSON como '%s':\n%s", path, traceback.format_exc())
@@ -3674,13 +4396,30 @@ class APCMainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
 
         if success:
-            self.status_bar.showMessage(f"Compilación exitosa: {info} ({page_count} páginas).")
+            self._ensure_config_extensions()
+            from datetime import datetime
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            active_phase = self.config.get_active_phase()
+            active_phase.compilation_count = int(getattr(active_phase, "compilation_count", 0) or 0) + 1
+            active_phase.last_compilation_date = stamp
+            self.config.compilation_count = int(getattr(self.config, "compilation_count", 0) or 0) + 1
+            self.config.last_compilation_date = stamp
+
+            if self.config.config_file_path:
+                self._persist_visual_and_compile_state_to_json(Path(self.config.config_file_path))
+
+            self._refresh_kpis()
+            self.status_bar.showMessage(
+                f"Compilación exitosa (#{active_phase.compilation_count} en {stamp}): {info} ({page_count} páginas)."
+            )
             QMessageBox.information(
                 self,
                 "Fase Compilada",
                 f"La fase se ha compilado correctamente.\n\n"
                 f"Archivo: {info}\n"
-                f"Total páginas: {page_count}"
+                f"Total páginas: {page_count}\n"
+                f"Compilaciones de fase: {active_phase.compilation_count}\n"
+                f"Última generación: {stamp}"
             )
         else:
             self.status_bar.showMessage(f"Error en la compilación. Revise {self.log_path.name}")
@@ -3703,7 +4442,7 @@ def _install_exception_hook(log_path: Path):
             if QApplication.instance() is not None:
                 QMessageBox.critical(
                     None,
-                    "Error no controlado en APC",
+                    "Error no controlado en CROAR",
                     f"{details}\n\nRegistro guardado en:\n{log_path}"
                 )
         except Exception:
@@ -3725,7 +4464,7 @@ def main():
             LOGGER.debug("No se pudo aplicar HighDpiScaleFactorRoundingPolicy: %s", dpi_exc)
 
         app = QApplication(sys.argv)
-        app.setApplicationName("APC - Architecture Project Compiler")
+        app.setApplicationName("CROAR - Compilador de pROyectos de ARquitectura")
         app.setStyleSheet(DARK_DASHBOARD_QSS)
 
         window = APCMainWindow(log_path=LOG_PATH)
