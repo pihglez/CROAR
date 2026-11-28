@@ -41,7 +41,7 @@ LOGGER = logging.getLogger("CROAR")
 
 def get_log_file_path() -> Path:
     """
-    Determina una ruta escribible para apc.log tanto en ejecución directa
+    Determina una ruta escribible para croar.log tanto en ejecución directa
     como en binarios empaquetados con PyInstaller.
     """
     if getattr(sys, "frozen", False):
@@ -77,7 +77,7 @@ def setup_logging() -> Path:
 
     LOGGER.info("==========================================================")
     LOGGER.info(
-        "Iniciando CROAR | Python %s | Frozen=%s",
+        "Iniciando APC | Python %s | Frozen=%s",
         sys.version.split()[0],
         getattr(sys, "frozen", False)
     )
@@ -89,7 +89,7 @@ LOG_PATH = setup_logging()
 
 import json
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Tuple, Any
 
 from pypdf import PdfReader, PdfWriter
@@ -105,7 +105,8 @@ from PySide6.QtWidgets import (
     QSplitter, QTreeWidget, QTreeWidgetItem, QListWidget, QListWidgetItem,
     QLabel, QPushButton, QLineEdit, QFileDialog, QMessageBox, QMenu,
     QInputDialog, QProgressBar, QFrame, QCheckBox, QToolBar, QStatusBar,
-    QAbstractItemView, QDialog, QSpinBox, QTextEdit, QFormLayout, QDialogButtonBox
+    QAbstractItemView, QDialog, QSpinBox, QTextEdit, QFormLayout, QDialogButtonBox,
+    QTabBar, QComboBox
 )
 
 
@@ -220,6 +221,10 @@ def is_pdf_file(path_str: str) -> bool:
     return Path(path_str).suffix.lower() == ".pdf"
 
 
+def sanitize_section_key(raw_name: str) -> str:
+    return raw_name.strip().lower().replace(" ", "_")
+
+
 def _render_qt_pdf_to_reader(
     width_pt: float,
     height_pt: float,
@@ -262,6 +267,7 @@ def _render_qt_pdf_to_reader(
 
 def build_section_cover_pdf_reader(
     project_name: str,
+    phase_title: str,
     section_label: str,
     width_pt: float = 595.28,
     height_pt: float = 841.89
@@ -276,7 +282,11 @@ def build_section_cover_pdf_reader(
         f_proj.setBold(True)
         painter.setFont(f_proj)
         painter.setPen(QColor("#475569"))
-        painter.drawText(QRectF(54, 140, w - 108, 28), Qt.AlignmentFlag.AlignLeft, project_name.upper())
+        painter.drawText(
+            QRectF(54, 140, w - 108, 28),
+            Qt.AlignmentFlag.AlignLeft,
+            f"{project_name} — {phase_title}".upper()
+        )
 
         f_tag = QFont("Arial", 10)
         painter.setFont(f_tag)
@@ -321,7 +331,7 @@ def build_page_number_overlay_reader(
 
 
 # ==============================================================================
-# 2. CAPA DE DATOS Y CONFIGURACIÓN (ProjectConfig)
+# 2. CAPA DE DATOS Y CONFIGURACIÓN MULTIFASE (ProjectConfig & PhaseCompilation)
 # ==============================================================================
 
 @dataclass
@@ -459,37 +469,98 @@ class StructureMigrationPlan:
 
 
 @dataclass
+class PhaseCompilation:
+    """Compilación documental independiente para una fase concreta del proyecto."""
+    phase_key: str
+    phase_title: str
+    documentos: Dict[str, List[DocumentItem]] = field(default_factory=dict)
+    add_section_cover_bookmarks: bool = True
+    add_file_bookmarks: bool = True
+    add_imported_bookmarks: bool = True
+    add_section_covers: bool = False
+    add_page_numbers: bool = False
+    pdf_metadata: PdfMetadataConfig = field(default_factory=PdfMetadataConfig)
+
+    def ensure_initialized(self, sections: List[str], attachments_key: str = "adjuntos") -> None:
+        existing_adj = copy.deepcopy(self.documentos.get(attachments_key, []))
+        new_docs: Dict[str, List[DocumentItem]] = {}
+        for sec in sections:
+            if sec and sec != attachments_key:
+                new_docs[sec] = copy.deepcopy(self.documentos.get(sec, []))
+        for sec, items in self.documentos.items():
+            if sec not in new_docs and sec != attachments_key:
+                new_docs[sec] = copy.deepcopy(items)
+        new_docs[attachments_key] = existing_adj
+        self.documentos = new_docs
+
+    def to_dict(self, attachments_key: str = "adjuntos") -> dict:
+        main_keys = [k for k in self.documentos.keys() if k != attachments_key]
+        ordered_keys = main_keys + ([attachments_key] if attachments_key in self.documentos else [])
+        return {
+            "titulo": self.phase_title,
+            "opciones": {
+                "marcadores_seccion": self.add_section_cover_bookmarks,
+                "marcadores_archivo": self.add_file_bookmarks,
+                "marcadores_importados": self.add_imported_bookmarks,
+                "portadas_capitulo": self.add_section_covers,
+                "numeracion_paginas": self.add_page_numbers,
+                "metadatos": self.pdf_metadata.to_dict(),
+            },
+            "documentos": {
+                sec: [item.to_dict() for item in self.documentos.get(sec, [])]
+                for sec in ordered_keys
+            }
+        }
+
+
+@dataclass
 class LoadedJsonBundle:
     """Datos validados extraídos de un archivo JSON antes de aplicarse."""
     config_file_path: Path
     project_name: str
-    target_main_sections: List[str]
-    add_section_cover_bookmarks: bool
-    add_file_bookmarks: bool
-    add_imported_bookmarks: bool
-    add_section_covers: bool
-    add_page_numbers: bool
-    pdf_metadata: PdfMetadataConfig
-    loaded_attachments: List[DocumentItem]
+    phases: List[PhaseCompilation]
+    phase_chapters_map: Dict[str, List[str]]
+    section_labels: Dict[str, str]
+    active_phase_key: str
 
 
 class ProjectConfig:
     """
-    Gestiona la estructura de documentos CTE, la persistencia JSON y las
-    operaciones CRUD sobre las secciones y archivos del proyecto.
+    Gestiona la estructura de documentos por fase del proyecto, los capítulos
+    mínimos configurables por fase, la persistencia JSON y las operaciones CRUD.
     """
-    NATURAL_MAIN_SECTIONS = [
-        "memoria",
-        "anexos_memoria",
-        "pliego",
-        "mediciones",
-        "presupuesto",
-        "planos",
-    ]
     ATTACHMENTS_SECTION = "adjuntos"
-    DEFAULT_SECTIONS = NATURAL_MAIN_SECTIONS + [ATTACHMENTS_SECTION]
 
-    SECTION_LABELS = {
+    DEFAULT_PHASE_CHAPTERS: Dict[str, List[str]] = {
+        "anteproyecto": [
+            "memoria",
+            "anexos_memoria",
+            "presupuesto",
+            "planos",
+        ],
+        "proyecto_basico": [
+            "memoria",
+            "anexos_memoria",
+            "presupuesto",
+            "planos",
+        ],
+        "proyecto_ejecucion": [
+            "memoria",
+            "anexos_memoria",
+            "pliego",
+            "mediciones",
+            "presupuesto",
+            "planos",
+        ],
+    }
+
+    DEFAULT_PHASE_TITLES: Dict[str, str] = {
+        "anteproyecto": "Anteproyecto",
+        "proyecto_basico": "Proyecto Básico",
+        "proyecto_ejecucion": "Proyecto de Ejecución",
+    }
+
+    DEFAULT_SECTION_LABELS: Dict[str, str] = {
         "memoria": "MEMORIA",
         "anexos_memoria": "ANEJOS A LA MEMORIA",
         "pliego": "PLIEGO",
@@ -502,92 +573,249 @@ class ProjectConfig:
     def __init__(self):
         self.project_name: str = "Proyecto_Arquitectura_CTE"
         self.config_file_path: Optional[Path] = None
-        self.documentos: Dict[str, List[DocumentItem]] = {
-            sec: [] for sec in self.DEFAULT_SECTIONS
+        self.section_labels: Dict[str, str] = dict(self.DEFAULT_SECTION_LABELS)
+        self.phase_chapters: Dict[str, List[str]] = {
+            k: list(v) for k, v in self.DEFAULT_PHASE_CHAPTERS.items()
         }
-        self.add_section_cover_bookmarks: bool = True
-        self.add_file_bookmarks: bool = True
-        self.add_imported_bookmarks: bool = True
-        self.add_section_covers: bool = False
-        self.add_page_numbers: bool = False
-        self.pdf_metadata: PdfMetadataConfig = PdfMetadataConfig()
+        self.phases: List[PhaseCompilation] = []
+        self.active_phase_key: str = "proyecto_basico"
+        self.reset_to_default()
 
     def reset_to_default(self) -> None:
         self.project_name = "Proyecto_Arquitectura_CTE"
         self.config_file_path = None
-        self.documentos = {sec: [] for sec in self.DEFAULT_SECTIONS}
-        self.add_section_cover_bookmarks = True
-        self.add_file_bookmarks = True
-        self.add_imported_bookmarks = True
-        self.add_section_covers = False
-        self.add_page_numbers = False
-        self.pdf_metadata = PdfMetadataConfig()
+        self.section_labels = dict(self.DEFAULT_SECTION_LABELS)
+        self.phase_chapters = {
+            k: list(v) for k, v in self.DEFAULT_PHASE_CHAPTERS.items()
+        }
+        initial_phase = self._build_phase_instance("proyecto_basico", "Proyecto Básico")
+        self.phases = [initial_phase]
+        self.active_phase_key = initial_phase.phase_key
+
+    def _build_phase_instance(self, phase_key: str, phase_title: Optional[str] = None) -> PhaseCompilation:
+        key = sanitize_section_key(phase_key) or "fase_adicional"
+        title = (phase_title or "").strip() or self.DEFAULT_PHASE_TITLES.get(
+            key, key.replace("_", " ").title()
+        )
+        chapters = list(self.get_phase_minimum_chapters(key))
+        docs: Dict[str, List[DocumentItem]] = {sec: [] for sec in chapters}
+        docs[self.ATTACHMENTS_SECTION] = []
+        return PhaseCompilation(
+            phase_key=key,
+            phase_title=title,
+            documentos=docs,
+        )
+
+    def get_phase_minimum_chapters(self, phase_key: str) -> List[str]:
+        key = sanitize_section_key(phase_key)
+        if key in self.phase_chapters and self.phase_chapters[key]:
+            return [c for c in self.phase_chapters[key] if c and c != self.ATTACHMENTS_SECTION]
+        if key in self.DEFAULT_PHASE_CHAPTERS:
+            return list(self.DEFAULT_PHASE_CHAPTERS[key])
+        return ["memoria", "planos"]
+
+    def get_active_phase(self) -> PhaseCompilation:
+        for p in self.phases:
+            if p.phase_key == self.active_phase_key:
+                p.ensure_initialized(self.get_phase_minimum_chapters(p.phase_key), self.ATTACHMENTS_SECTION)
+                return p
+        if not self.phases:
+            fallback = self._build_phase_instance("proyecto_basico", "Proyecto Básico")
+            self.phases = [fallback]
+        self.active_phase_key = self.phases[0].phase_key
+        self.phases[0].ensure_initialized(
+            self.get_phase_minimum_chapters(self.phases[0].phase_key),
+            self.ATTACHMENTS_SECTION
+        )
+        return self.phases[0]
+
+    def get_phase_by_key(self, phase_key: str) -> Optional[PhaseCompilation]:
+        for p in self.phases:
+            if p.phase_key == phase_key:
+                return p
+        return None
+
+    def create_phase(self, phase_key: str, phase_title: Optional[str] = None) -> Optional[PhaseCompilation]:
+        base_key = sanitize_section_key(phase_key)
+        if not base_key:
+            return None
+        candidate = base_key
+        suffix = 2
+        existing_keys = {p.phase_key for p in self.phases}
+        while candidate in existing_keys:
+            candidate = f"{base_key}_{suffix}"
+            suffix += 1
+        if candidate not in self.phase_chapters:
+            self.phase_chapters[candidate] = list(self.get_phase_minimum_chapters(base_key))
+        new_phase = self._build_phase_instance(candidate, phase_title)
+        self.phases.append(new_phase)
+        self.active_phase_key = new_phase.phase_key
+        return new_phase
+
+    def remove_phase(self, phase_key: str) -> bool:
+        if len(self.phases) <= 1:
+            return False
+        for idx, p in enumerate(self.phases):
+            if p.phase_key == phase_key:
+                self.phases.pop(idx)
+                if self.active_phase_key == phase_key:
+                    new_idx = min(idx, len(self.phases) - 1)
+                    self.active_phase_key = self.phases[new_idx].phase_key
+                return True
+        return False
+
+    # --- Propiedades delegadas a la fase activa para compatibilidad total ---
+
+    @property
+    def documentos(self) -> Dict[str, List[DocumentItem]]:
+        return self.get_active_phase().documentos
+
+    @documentos.setter
+    def documentos(self, value: Dict[str, List[DocumentItem]]) -> None:
+        self.get_active_phase().documentos = value
+
+    @property
+    def add_section_cover_bookmarks(self) -> bool:
+        return self.get_active_phase().add_section_cover_bookmarks
+
+    @add_section_cover_bookmarks.setter
+    def add_section_cover_bookmarks(self, value: bool) -> None:
+        self.get_active_phase().add_section_cover_bookmarks = value
+
+    @property
+    def add_file_bookmarks(self) -> bool:
+        return self.get_active_phase().add_file_bookmarks
+
+    @add_file_bookmarks.setter
+    def add_file_bookmarks(self, value: bool) -> None:
+        self.get_active_phase().add_file_bookmarks = value
+
+    @property
+    def add_imported_bookmarks(self) -> bool:
+        return self.get_active_phase().add_imported_bookmarks
+
+    @add_imported_bookmarks.setter
+    def add_imported_bookmarks(self, value: bool) -> None:
+        self.get_active_phase().add_imported_bookmarks = value
+
+    @property
+    def add_section_covers(self) -> bool:
+        return self.get_active_phase().add_section_covers
+
+    @add_section_covers.setter
+    def add_section_covers(self, value: bool) -> None:
+        self.get_active_phase().add_section_covers = value
+
+    @property
+    def add_page_numbers(self) -> bool:
+        return self.get_active_phase().add_page_numbers
+
+    @add_page_numbers.setter
+    def add_page_numbers(self, value: bool) -> None:
+        self.get_active_phase().add_page_numbers = value
+
+    @property
+    def pdf_metadata(self) -> PdfMetadataConfig:
+        return self.get_active_phase().pdf_metadata
+
+    @pdf_metadata.setter
+    def pdf_metadata(self, value: PdfMetadataConfig) -> None:
+        self.get_active_phase().pdf_metadata = value
 
     def get_section_label(self, section: str) -> str:
-        return self.SECTION_LABELS.get(section, section.replace("_", " ").upper())
+        if section in self.section_labels and self.section_labels[section]:
+            return self.section_labels[section]
+        if section in self.DEFAULT_SECTION_LABELS:
+            return self.DEFAULT_SECTION_LABELS[section]
+        return section.replace("_", " ").upper()
 
-    def sort_attachments(self) -> None:
+    def register_section_label(self, section_key: str, label: Optional[str] = None) -> None:
+        key = sanitize_section_key(section_key)
+        if not key or key == self.ATTACHMENTS_SECTION:
+            return
+        if label and label.strip():
+            self.section_labels[key] = label.strip().upper()
+        elif key not in self.section_labels:
+            self.section_labels[key] = key.replace("_", " ").upper()
+
+    def sort_attachments(self, phase: Optional[PhaseCompilation] = None) -> None:
         """Ordena alfabéticamente por nombre de archivo los elementos de 'adjuntos'."""
-        if self.ATTACHMENTS_SECTION in self.documentos:
-            self.documentos[self.ATTACHMENTS_SECTION].sort(
+        docs = phase.documentos if phase is not None else self.documentos
+        if self.ATTACHMENTS_SECTION in docs:
+            docs[self.ATTACHMENTS_SECTION].sort(
                 key=lambda item: Path(item.file_path).name.lower()
             )
 
-    def _normalize_order(self) -> None:
+    def _normalize_order(self, phase: Optional[PhaseCompilation] = None) -> None:
         """Garantiza que 'adjuntos' permanezca al final y ordenado alfabéticamente."""
-        self.sort_attachments()
-        if self.ATTACHMENTS_SECTION not in self.documentos:
-            self.documentos[self.ATTACHMENTS_SECTION] = []
+        docs = phase.documentos if phase is not None else self.documentos
+        self.sort_attachments(phase)
+        if self.ATTACHMENTS_SECTION not in docs:
+            docs[self.ATTACHMENTS_SECTION] = []
         else:
-            adj_items = self.documentos.pop(self.ATTACHMENTS_SECTION)
-            self.documentos[self.ATTACHMENTS_SECTION] = adj_items
+            adj_items = docs.pop(self.ATTACHMENTS_SECTION)
+            docs[self.ATTACHMENTS_SECTION] = adj_items
 
-    def get_main_sections(self) -> List[str]:
-        self._normalize_order()
-        return [k for k in self.documentos.keys() if k != self.ATTACHMENTS_SECTION]
+    def get_main_sections(self, phase: Optional[PhaseCompilation] = None) -> List[str]:
+        docs = phase.documentos if phase is not None else self.documentos
+        self._normalize_order(phase)
+        return [k for k in docs.keys() if k != self.ATTACHMENTS_SECTION]
 
-    def get_sections(self) -> List[str]:
-        self._normalize_order()
-        return list(self.documentos.keys())
+    def get_sections(self, phase: Optional[PhaseCompilation] = None) -> List[str]:
+        docs = phase.documentos if phase is not None else self.documentos
+        self._normalize_order(phase)
+        return list(docs.keys())
 
-    def add_section(self, section_name: str) -> bool:
-        key = section_name.strip().lower().replace(" ", "_")
-        if not key or key in self.documentos or key == self.ATTACHMENTS_SECTION:
+    def add_section(self, section_name: str, phase: Optional[PhaseCompilation] = None) -> bool:
+        key = sanitize_section_key(section_name)
+        docs = phase.documentos if phase is not None else self.documentos
+        if not key or key in docs or key == self.ATTACHMENTS_SECTION:
             return False
-        adj_items = self.documentos.pop(self.ATTACHMENTS_SECTION, [])
-        self.documentos[key] = []
-        self.documentos[self.ATTACHMENTS_SECTION] = adj_items
+        self.register_section_label(key, section_name)
+        adj_items = docs.pop(self.ATTACHMENTS_SECTION, [])
+        docs[key] = []
+        docs[self.ATTACHMENTS_SECTION] = adj_items
         return True
 
-    def rename_section(self, old_name: str, new_name: str) -> bool:
+    def rename_section(self, old_name: str, new_name: str, phase: Optional[PhaseCompilation] = None) -> bool:
         if old_name == self.ATTACHMENTS_SECTION:
             return False
-        new_key = new_name.strip().lower().replace(" ", "_")
+        new_key = sanitize_section_key(new_name)
+        docs = phase.documentos if phase is not None else self.documentos
         if (
-            old_name not in self.documentos
+            old_name not in docs
             or not new_key
             or new_key == self.ATTACHMENTS_SECTION
-            or (new_key in self.documentos and new_key != old_name)
+            or (new_key in docs and new_key != old_name)
         ):
             return False
+        self.register_section_label(new_key, new_name)
         new_dict: Dict[str, List[DocumentItem]] = {}
-        for k, v in self.documentos.items():
+        for k, v in docs.items():
             new_dict[new_key if k == old_name else k] = v
-        self.documentos = new_dict
-        self._normalize_order()
+        if phase is not None:
+            phase.documentos = new_dict
+        else:
+            self.get_active_phase().documentos = new_dict
+        self._normalize_order(phase)
         return True
 
-    def is_protected_section(self, section_name: str) -> bool:
-        """Indica si una sección es obligatoria en un proyecto básico y de ejecución o es 'adjuntos'."""
-        return section_name == self.ATTACHMENTS_SECTION or section_name in self.NATURAL_MAIN_SECTIONS
+    def is_protected_section(self, section_name: str, phase_key: Optional[str] = None) -> bool:
+        """Indica si una sección es mínima en la fase actual o es 'adjuntos'."""
+        if section_name == self.ATTACHMENTS_SECTION:
+            return True
+        target_phase = phase_key or self.active_phase_key
+        return section_name in self.get_phase_minimum_chapters(target_phase)
 
-    def remove_section(self, section_name: str) -> bool:
-        if self.is_protected_section(section_name):
+    def remove_section(self, section_name: str, phase: Optional[PhaseCompilation] = None) -> bool:
+        target_phase_key = phase.phase_key if phase is not None else self.active_phase_key
+        if self.is_protected_section(section_name, target_phase_key):
             return False
-        main_secs = self.get_main_sections()
-        if section_name in self.documentos and len(main_secs) > len(self.NATURAL_MAIN_SECTIONS):
-            del self.documentos[section_name]
-            self._normalize_order()
+        docs = phase.documentos if phase is not None else self.documentos
+        main_secs = self.get_main_sections(phase)
+        if section_name in docs and len(main_secs) > 1:
+            del docs[section_name]
+            self._normalize_order(phase)
             return True
         return False
 
@@ -620,35 +848,46 @@ class ProjectConfig:
         self._rebuild_with_main_order(main)
         return True
 
-    def compute_natural_target_sections(self) -> List[str]:
-        """Devuelve la lista de capítulos principales en orden natural CTE (conservando extras)."""
+    def compute_natural_target_sections(self, phase_key: Optional[str] = None) -> List[str]:
+        """Devuelve la lista de capítulos en orden natural de la fase (conservando capítulos extra)."""
+        target_key = phase_key or self.active_phase_key
+        min_chapters = self.get_phase_minimum_chapters(target_key)
         main = self.get_main_sections()
         ordered: List[str] = []
-        for s in self.NATURAL_MAIN_SECTIONS:
-            if s in main:
+        for s in min_chapters:
+            if s in main and s not in ordered:
                 ordered.append(s)
         for s in main:
             if s not in ordered:
                 ordered.append(s)
         return ordered
 
-    def compute_default_target_sections(self) -> List[str]:
-        """Devuelve la estructura de capítulos por defecto para proyecto básico y de ejecución."""
-        return list(self.NATURAL_MAIN_SECTIONS)
+    def compute_default_target_sections(self, phase_key: Optional[str] = None) -> List[str]:
+        """Devuelve los capítulos mínimos configurados por defecto para la fase."""
+        target_key = phase_key or self.active_phase_key
+        return list(self.get_phase_minimum_chapters(target_key))
 
-    def plan_structure_migration(self, target_main_sections: List[str]) -> StructureMigrationPlan:
+    def plan_structure_migration_for_docs(
+        self,
+        current_docs: Dict[str, List[DocumentItem]],
+        target_main_sections: List[str]
+    ) -> StructureMigrationPlan:
         """
-        Analiza el cambio desde la estructura actual de capítulos a `target_main_sections`.
+        Analiza el cambio desde `current_docs` a `target_main_sections`.
         Los documentos en `adjuntos` nunca se mueven de `adjuntos`.
+        Si existen capítulos coincidentes, se conserva el orden previo en ellos y los
+        documentos de capítulos ausentes van al final del primer capítulo destino.
+        Si no existen similitudes, todos los documentos de capítulos van al primer capítulo destino.
         """
-        clean_targets = [
-            s for s in target_main_sections
-            if s and s != self.ATTACHMENTS_SECTION
-        ]
+        clean_targets: List[str] = []
+        for s in target_main_sections:
+            k = sanitize_section_key(s)
+            if k and k != self.ATTACHMENTS_SECTION and k not in clean_targets:
+                clean_targets.append(k)
         if not clean_targets:
-            clean_targets = list(self.NATURAL_MAIN_SECTIONS)
+            clean_targets = list(self.get_phase_minimum_chapters(self.active_phase_key))
 
-        current_main = self.get_main_sections()
+        current_main = [k for k in current_docs.keys() if k != self.ATTACHMENTS_SECTION]
         has_differences = (current_main != clean_targets)
         overlapping_sections = [s for s in current_main if s in clean_targets]
         has_similarities = len(overlapping_sections) > 0
@@ -659,7 +898,7 @@ class ProjectConfig:
 
         if not has_similarities:
             for sec in current_main:
-                items = self.documentos.get(sec, [])
+                items = current_docs.get(sec, [])
                 if items:
                     changes_summary.append(
                         f"{len(items)} documento(s) de '{self.get_section_label(sec)}' "
@@ -668,12 +907,12 @@ class ProjectConfig:
                 migrated[first_target].extend(copy.deepcopy(items))
         else:
             for sec in clean_targets:
-                if sec in self.documentos:
-                    migrated[sec].extend(copy.deepcopy(self.documentos[sec]))
+                if sec in current_docs:
+                    migrated[sec].extend(copy.deepcopy(current_docs[sec]))
 
             for sec in current_main:
                 if sec not in clean_targets:
-                    items = self.documentos.get(sec, [])
+                    items = current_docs.get(sec, [])
                     if items:
                         changes_summary.append(
                             f"{len(items)} documento(s) de '{self.get_section_label(sec)}' "
@@ -685,7 +924,7 @@ class ProjectConfig:
             added_secs = [s for s in clean_targets if s not in current_main]
             if removed_secs and not changes_summary:
                 changes_summary.append(
-                    "Se eliminarán los capítulos sin correspondencia: "
+                    "Se omitirán los capítulos sin correspondencia: "
                     + ", ".join(self.get_section_label(s) for s in removed_secs) + "."
                 )
             if added_secs:
@@ -695,7 +934,7 @@ class ProjectConfig:
                 )
             if not changes_summary and has_differences:
                 changes_summary.append(
-                    "Cambiará el orden de los capítulos principales; los documentos conservan su agrupación y orden interno."
+                    "Cambiará el orden de los capítulos; los documentos conservan su agrupación y orden interno."
                 )
 
         return StructureMigrationPlan(
@@ -707,31 +946,41 @@ class ProjectConfig:
             changes_summary=changes_summary,
         )
 
-    def apply_structure_migration(self, plan: StructureMigrationPlan) -> None:
+    def plan_structure_migration(
+        self,
+        target_main_sections: List[str],
+        phase: Optional[PhaseCompilation] = None
+    ) -> StructureMigrationPlan:
+        docs = phase.documentos if phase is not None else self.documentos
+        return self.plan_structure_migration_for_docs(docs, target_main_sections)
+
+    def apply_structure_migration(
+        self,
+        plan: StructureMigrationPlan,
+        phase: Optional[PhaseCompilation] = None
+    ) -> None:
         """Aplica una migración de estructura ya validada, preservando `adjuntos`."""
-        adj_items = copy.deepcopy(self.documentos.get(self.ATTACHMENTS_SECTION, []))
+        target_phase = phase if phase is not None else self.get_active_phase()
+        adj_items = copy.deepcopy(target_phase.documentos.get(self.ATTACHMENTS_SECTION, []))
         new_docs: Dict[str, List[DocumentItem]] = {}
         for sec in plan.target_main_sections:
             new_docs[sec] = plan.migrated_main_docs.get(sec, [])
         new_docs[self.ATTACHMENTS_SECTION] = adj_items
-        self.documentos = new_docs
-        self._normalize_order()
-
-    def restore_natural_section_order(self) -> None:
-        plan = self.plan_structure_migration(self.compute_natural_target_sections())
-        self.apply_structure_migration(plan)
+        target_phase.documentos = new_docs
+        self._normalize_order(target_phase)
 
     def _rebuild_with_main_order(self, main_order: List[str]) -> None:
-        adj_items = self.documentos.get(self.ATTACHMENTS_SECTION, [])
+        phase = self.get_active_phase()
+        adj_items = phase.documentos.get(self.ATTACHMENTS_SECTION, [])
         new_dict: Dict[str, List[DocumentItem]] = {}
         for sec in main_order:
-            if sec in self.documentos:
-                new_dict[sec] = self.documentos[sec]
-        for sec, items in self.documentos.items():
+            if sec in phase.documentos:
+                new_dict[sec] = phase.documentos[sec]
+        for sec, items in phase.documentos.items():
             if sec not in new_dict and sec != self.ATTACHMENTS_SECTION:
                 new_dict[sec] = items
         new_dict[self.ATTACHMENTS_SECTION] = adj_items
-        self.documentos = new_dict
+        phase.documentos = new_dict
 
     def add_document(self, section: str, file_path: str, page_range: str = "all") -> DocumentItem:
         if section not in self.documentos:
@@ -808,20 +1057,32 @@ class ProjectConfig:
         return False
 
     def to_json_dict(self) -> dict:
-        self._normalize_order()
+        phases_payload: Dict[str, dict] = {}
+        for phase in self.phases:
+            self._normalize_order(phase)
+            phases_payload[phase.phase_key] = phase.to_dict(self.ATTACHMENTS_SECTION)
+
+        active = self.get_active_phase()
         return {
             "proyecto": self.project_name,
+            "fase_activa": self.active_phase_key,
+            "capitulos_por_fase": {
+                k: list(v) for k, v in self.phase_chapters.items()
+            },
+            "etiquetas_capitulos": dict(self.section_labels),
+            "fases": phases_payload,
+            # Claves de compatibilidad con la fase activa
             "opciones": {
-                "marcadores_seccion": self.add_section_cover_bookmarks,
-                "marcadores_archivo": self.add_file_bookmarks,
-                "marcadores_importados": self.add_imported_bookmarks,
-                "portadas_capitulo": self.add_section_covers,
-                "numeracion_paginas": self.add_page_numbers,
-                "metadatos": self.pdf_metadata.to_dict(),
+                "marcadores_seccion": active.add_section_cover_bookmarks,
+                "marcadores_archivo": active.add_file_bookmarks,
+                "marcadores_importados": active.add_imported_bookmarks,
+                "portadas_capitulo": active.add_section_covers,
+                "numeracion_paginas": active.add_page_numbers,
+                "metadatos": active.pdf_metadata.to_dict(),
             },
             "documentos": {
                 sec: [item.to_dict() for item in items]
-                for sec, items in self.documentos.items()
+                for sec, items in active.documentos.items()
             }
         }
 
@@ -832,85 +1093,183 @@ class ProjectConfig:
             json.dump(self.to_json_dict(), f, indent=4, ensure_ascii=False)
         self.config_file_path = target
 
+    def _parse_section_docs(self, raw_docs: dict, base_dir: Path) -> Dict[str, List[DocumentItem]]:
+        if not isinstance(raw_docs, dict) or not raw_docs:
+            raise ValueError("La estructura 'documentos' debe ser un objeto JSON con al menos una sección.")
+        parsed: Dict[str, List[DocumentItem]] = {}
+        for section_key, items_list in raw_docs.items():
+            if not isinstance(items_list, list):
+                raise ValueError(f"La sección '{section_key}' debe contener una lista de documentos.")
+            key_clean = sanitize_section_key(section_key)
+            if not key_clean:
+                continue
+            parsed[key_clean] = [
+                DocumentItem.from_raw(entry, base_dir=base_dir)
+                for entry in items_list
+            ]
+        if self.ATTACHMENTS_SECTION not in parsed:
+            parsed[self.ATTACHMENTS_SECTION] = []
+        return parsed
+
     def parse_json_bundle(self, path: str) -> LoadedJsonBundle:
-        """Lee y valida un JSON de configuración sin modificar el estado actual."""
+        """Lee y valida un JSON de configuración (multifase o legado) sin mutar el estado."""
         target = Path(path)
         LOGGER.info("Leyendo configuración JSON desde: %s", target)
         with target.open("r", encoding="utf-8") as f:
             data = json.load(f)
 
-        if not isinstance(data, dict) or "documentos" not in data:
-            raise ValueError("El archivo JSON no contiene la clave raíz 'documentos'.")
-
-        raw_docs = data["documentos"]
-        if not isinstance(raw_docs, dict) or not raw_docs:
-            raise ValueError("La estructura 'documentos' debe ser un objeto JSON con al menos una sección.")
+        if not isinstance(data, dict):
+            raise ValueError("El archivo JSON no contiene un objeto raíz válido.")
 
         base_dir = target.parent
-        loaded_docs: Dict[str, List[DocumentItem]] = {}
+        project_name = data.get("proyecto", target.stem)
 
-        for section_key, items_list in raw_docs.items():
-            if not isinstance(items_list, list):
-                raise ValueError(f"La sección '{section_key}' debe contener una lista de documentos.")
-            loaded_docs[section_key] = [
-                DocumentItem.from_raw(entry, base_dir=base_dir)
-                for entry in items_list
-            ]
+        labels = dict(self.DEFAULT_SECTION_LABELS)
+        raw_labels = data.get("etiquetas_capitulos")
+        if isinstance(raw_labels, dict):
+            for k, v in raw_labels.items():
+                if k and v:
+                    labels[sanitize_section_key(str(k))] = str(v).strip().upper()
 
-        target_main = [k for k in loaded_docs.keys() if k != self.ATTACHMENTS_SECTION]
-        if not target_main:
-            target_main = list(self.NATURAL_MAIN_SECTIONS)
+        chapters_map = {k: list(v) for k, v in self.DEFAULT_PHASE_CHAPTERS.items()}
+        raw_phase_chapters = data.get("capitulos_por_fase")
+        if isinstance(raw_phase_chapters, dict):
+            for pk, ch_list in raw_phase_chapters.items():
+                if isinstance(ch_list, list):
+                    clean_list = [
+                        sanitize_section_key(str(c))
+                        for c in ch_list
+                        if sanitize_section_key(str(c)) and sanitize_section_key(str(c)) != self.ATTACHMENTS_SECTION
+                    ]
+                    if clean_list:
+                        chapters_map[sanitize_section_key(str(pk))] = clean_list
 
-        loaded_attachments = list(loaded_docs.get(self.ATTACHMENTS_SECTION, []))
-        opts = data.get("opciones", {})
+        loaded_phases: List[PhaseCompilation] = []
+        raw_phases = data.get("fases")
+
+        if isinstance(raw_phases, dict) and raw_phases:
+            for p_key_raw, p_data in raw_phases.items():
+                if not isinstance(p_data, dict):
+                    continue
+                p_key = sanitize_section_key(str(p_key_raw))
+                p_title = str(p_data.get("titulo") or self.DEFAULT_PHASE_TITLES.get(p_key) or p_key.replace("_", " ").title())
+                p_docs = self._parse_section_docs(p_data.get("documentos", {}), base_dir=base_dir)
+                opts = p_data.get("opciones", {})
+                phase_obj = PhaseCompilation(
+                    phase_key=p_key,
+                    phase_title=p_title,
+                    documentos=p_docs,
+                    add_section_cover_bookmarks=opts.get("marcadores_seccion", True),
+                    add_file_bookmarks=opts.get("marcadores_archivo", True),
+                    add_imported_bookmarks=opts.get("marcadores_importados", True),
+                    add_section_covers=opts.get("portadas_capitulo", False),
+                    add_page_numbers=opts.get("numeracion_paginas", False),
+                    pdf_metadata=PdfMetadataConfig.from_dict(opts.get("metadatos")),
+                )
+                self._normalize_order(phase_obj)
+                loaded_phases.append(phase_obj)
+                if p_key not in chapters_map:
+                    main_secs = [k for k in phase_obj.documentos.keys() if k != self.ATTACHMENTS_SECTION]
+                    if main_secs:
+                        chapters_map[p_key] = main_secs
+        else:
+            if "documentos" not in data:
+                raise ValueError("El archivo JSON no contiene 'fases' ni la clave raíz 'documentos'.")
+            p_docs = self._parse_section_docs(data["documentos"], base_dir=base_dir)
+            opts = data.get("opciones", {})
+            active_key = sanitize_section_key(str(data.get("fase_activa", "proyecto_ejecucion"))) or "proyecto_ejecucion"
+            p_title = self.DEFAULT_PHASE_TITLES.get(active_key, active_key.replace("_", " ").title())
+            phase_obj = PhaseCompilation(
+                phase_key=active_key,
+                phase_title=p_title,
+                documentos=p_docs,
+                add_section_cover_bookmarks=opts.get("marcadores_seccion", True),
+                add_file_bookmarks=opts.get("marcadores_archivo", True),
+                add_imported_bookmarks=opts.get("marcadores_importados", True),
+                add_section_covers=opts.get("portadas_capitulo", False),
+                add_page_numbers=opts.get("numeracion_paginas", False),
+                pdf_metadata=PdfMetadataConfig.from_dict(opts.get("metadatos")),
+            )
+            self._normalize_order(phase_obj)
+            loaded_phases.append(phase_obj)
+            main_secs = [k for k in phase_obj.documentos.keys() if k != self.ATTACHMENTS_SECTION]
+            if main_secs and active_key not in chapters_map:
+                chapters_map[active_key] = main_secs
+
+        if not loaded_phases:
+            raise ValueError("No se encontraron fases válidas en el archivo JSON.")
+
+        desired_active = sanitize_section_key(str(data.get("fase_activa", loaded_phases[0].phase_key)))
+        valid_keys = {p.phase_key for p in loaded_phases}
+        active_phase_key = desired_active if desired_active in valid_keys else loaded_phases[0].phase_key
 
         return LoadedJsonBundle(
             config_file_path=target,
-            project_name=data.get("proyecto", target.stem),
-            target_main_sections=target_main,
-            add_section_cover_bookmarks=opts.get("marcadores_seccion", True),
-            add_file_bookmarks=opts.get("marcadores_archivo", True),
-            add_imported_bookmarks=opts.get("marcadores_importados", True),
-            add_section_covers=opts.get("portadas_capitulo", False),
-            add_page_numbers=opts.get("numeracion_paginas", False),
-            pdf_metadata=PdfMetadataConfig.from_dict(opts.get("metadatos")),
-            loaded_attachments=loaded_attachments,
+            project_name=project_name,
+            phases=loaded_phases,
+            phase_chapters_map=chapters_map,
+            section_labels=labels,
+            active_phase_key=active_phase_key,
         )
 
-    def apply_loaded_json_bundle(self, bundle: LoadedJsonBundle, plan: StructureMigrationPlan) -> None:
-        """Aplica la configuración cargada desde JSON y migra la estructura de capítulos."""
-        self.apply_structure_migration(plan)
-        if not self.documentos.get(self.ATTACHMENTS_SECTION) and bundle.loaded_attachments:
-            self.documentos[self.ATTACHMENTS_SECTION] = copy.deepcopy(bundle.loaded_attachments)
-            self.sort_attachments()
-
+    def apply_loaded_json_bundle(
+        self,
+        bundle: LoadedJsonBundle,
+        plan: StructureMigrationPlan
+    ) -> None:
+        """
+        Aplica la configuración JSON y migra los documentos existentes de la fase activa
+        respetando `adjuntos` y el plan de similitud/migración.
+        """
+        prev_docs = copy.deepcopy(self.get_active_phase().documentos)
         self.project_name = bundle.project_name
-        self.add_section_cover_bookmarks = bundle.add_section_cover_bookmarks
-        self.add_file_bookmarks = bundle.add_file_bookmarks
-        self.add_imported_bookmarks = bundle.add_imported_bookmarks
-        self.add_section_covers = bundle.add_section_covers
-        self.add_page_numbers = bundle.add_page_numbers
-        self.pdf_metadata = copy.deepcopy(bundle.pdf_metadata)
+        self.section_labels = dict(bundle.section_labels)
+        self.phase_chapters = {k: list(v) for k, v in bundle.phase_chapters_map.items()}
+        self.phases = copy.deepcopy(bundle.phases)
+        self.active_phase_key = bundle.active_phase_key
+
+        target_phase = self.get_active_phase()
+        # Si la fase activa cargada no tenía documentos propios y había documentos previos, migrarlos
+        has_any_loaded_doc = any(
+            len(items) > 0
+            for sec, items in target_phase.documentos.items()
+            if sec != self.ATTACHMENTS_SECTION
+        )
+        prev_has_any_doc = any(
+            len(items) > 0
+            for sec, items in prev_docs.items()
+            if sec != self.ATTACHMENTS_SECTION
+        )
+        if not has_any_loaded_doc and prev_has_any_doc:
+            migrated_plan = self.plan_structure_migration_for_docs(prev_docs, plan.target_main_sections)
+            self.apply_structure_migration(migrated_plan, target_phase)
+
+        prev_adj = prev_docs.get(self.ATTACHMENTS_SECTION, [])
+        if not target_phase.documentos.get(self.ATTACHMENTS_SECTION) and prev_adj:
+            target_phase.documentos[self.ATTACHMENTS_SECTION] = copy.deepcopy(prev_adj)
+
+        self._normalize_order(target_phase)
         self.config_file_path = bundle.config_file_path
-        self._normalize_order()
-        LOGGER.info("Configuración JSON aplicada (%d capítulos principales).", len(self.get_main_sections()))
+        LOGGER.info("Configuración JSON aplicada (%d fase(s)).", len(self.phases))
 
     def load_from_file(self, path: str) -> None:
         """Carga directa sin diálogo (útil si se invoca programáticamente)."""
         bundle = self.parse_json_bundle(path)
-        plan = self.plan_structure_migration(bundle.target_main_sections)
+        target_main = [k for k in bundle.phases[0].documentos.keys() if k != self.ATTACHMENTS_SECTION]
+        plan = self.plan_structure_migration(target_main)
         self.apply_loaded_json_bundle(bundle, plan)
 
-    def get_summary_stats(self) -> Tuple[int, int, int, int]:
+    def get_summary_stats(self, phase: Optional[PhaseCompilation] = None) -> Tuple[int, int, int, int]:
         """
         Devuelve (archivos_incluidos, total_paginas_compilar, archivos_con_error, archivos_excluidos).
         Solo los archivos .pdf incluidos fuera de 'adjuntos' suman páginas a la compilación.
         """
+        docs = phase.documentos if phase is not None else self.documentos
         active_files = 0
         total_pages = 0
         errors = 0
         excluded_files = 0
-        for sec, items in self.documentos.items():
+        for sec, items in docs.items():
             for item in items:
                 if not item.exists:
                     errors += 1
@@ -1051,7 +1410,7 @@ class PDFCompilerWorker(QThread):
 
     def _build_metadata_dict(self) -> Dict[str, str]:
         meta = self.config.pdf_metadata
-        title = meta.title.strip() or self.config.project_name
+        title = meta.title.strip() or f"{self.config.project_name} - {self.config.get_active_phase().phase_title}"
         out: Dict[str, str] = {
             "/Title": title,
             "/Creator": "APC - Architecture Project Compiler (pypdf)",
@@ -1071,6 +1430,7 @@ class PDFCompilerWorker(QThread):
         current_page_0based = 0
         section_outlines: Dict[str, Any] = {}
         sections_with_cover: set = set()
+        phase_title = self.config.get_active_phase().phase_title
 
         tasks: List[Tuple[str, DocumentItem]] = []
         for sec, items in self.config.documentos.items():
@@ -1092,12 +1452,12 @@ class PDFCompilerWorker(QThread):
                 file_name = Path(item.file_path).name
                 sec_label = self.config.get_section_label(section)
                 LOGGER.debug(
-                    "Paso %d/%d | Sección='%s' | Archivo='%s' | Rango='%s' | GenBM=%s",
-                    idx, total_steps, section, item.file_path, item.page_range, item.generate_bookmarks
+                    "Paso %d/%d | Fase='%s' | Sección='%s' | Archivo='%s' | Rango='%s' | GenBM=%s",
+                    idx, total_steps, phase_title, section, item.file_path, item.page_range, item.generate_bookmarks
                 )
                 self.progress_updated.emit(
                     int(((idx - 1) / total_steps) * 100),
-                    f"Procesando [{sec_label}]: {file_name}..."
+                    f"Procesando [{phase_title} - {sec_label}]: {file_name}..."
                 )
 
                 if not Path(item.file_path).is_file():
@@ -1129,6 +1489,7 @@ class PDFCompilerWorker(QThread):
                     h_pt = float(first_page.mediabox.height)
                     cover_reader = build_section_cover_pdf_reader(
                         project_name=self.config.project_name,
+                        phase_title=phase_title,
                         section_label=sec_label,
                         width_pt=w_pt,
                         height_pt=h_pt
@@ -1278,6 +1639,264 @@ class MetadataDialog(QDialog):
             subject=self.txt_subject.text().strip(),
             keywords=self.txt_keywords.text().strip(),
         )
+
+
+class PhaseChaptersDialog(QDialog):
+    """
+    Ventana auxiliar para asignar los capítulos mínimos (u otros nuevos)
+    a cada una de las fases del proyecto.
+    """
+
+    def __init__(self, config: ProjectConfig, current_phase_key: str, parent=None):
+        super().__init__(parent)
+        self.config = config
+        self.setWindowTitle("Capítulos mínimos por fase")
+        self.resize(540, 440)
+
+        # Copia de trabajo de capítulos por fase y etiquetas
+        self._working_chapters: Dict[str, List[str]] = {
+            k: list(v) for k, v in config.phase_chapters.items()
+        }
+        for phase in config.phases:
+            if phase.phase_key not in self._working_chapters:
+                self._working_chapters[phase.phase_key] = list(
+                    config.get_phase_minimum_chapters(phase.phase_key)
+                )
+        self._working_labels: Dict[str, str] = dict(config.section_labels)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        lbl_info = QLabel(
+            "Seleccione una fase para definir sus capítulos mínimos u otros nuevos. "
+            "Los capítulos marcados como [Mínimo] no pueden eliminarse dentro de esa fase."
+        )
+        lbl_info.setWordWrap(True)
+        lbl_info.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        layout.addWidget(lbl_info)
+
+        phase_row = QHBoxLayout()
+        phase_row.addWidget(QLabel("Fase:"))
+        self.combo_phase = QComboBox()
+        phase_items: List[Tuple[str, str]] = []
+        seen_keys: set = set()
+        for p in config.phases:
+            phase_items.append((p.phase_key, p.phase_title))
+            seen_keys.add(p.phase_key)
+        for pk in self._working_chapters.keys():
+            if pk not in seen_keys:
+                title = config.DEFAULT_PHASE_TITLES.get(pk, pk.replace("_", " ").title())
+                phase_items.append((pk, title))
+                seen_keys.add(pk)
+
+        selected_idx = 0
+        for idx, (pk, ptitle) in enumerate(phase_items):
+            self.combo_phase.addItem(f"{ptitle} ({pk})", pk)
+            if pk == current_phase_key:
+                selected_idx = idx
+        self.combo_phase.setCurrentIndex(selected_idx)
+        self.combo_phase.currentIndexChanged.connect(self._on_phase_changed)
+        phase_row.addWidget(self.combo_phase, stretch=1)
+        layout.addLayout(phase_row)
+
+        self.list_chapters = QListWidget()
+        self.list_chapters.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        layout.addWidget(self.list_chapters, stretch=1)
+
+        add_row = QHBoxLayout()
+        self.txt_new_chapter = QLineEdit()
+        self.txt_new_chapter.setPlaceholderText("Nuevo capítulo (ej. seguridad_salud o mediciones)...")
+        btn_add = QPushButton("+ Añadir capítulo")
+        btn_add.clicked.connect(self._on_add_chapter)
+        add_row.addWidget(self.txt_new_chapter, stretch=1)
+        add_row.addWidget(btn_add)
+        layout.addLayout(add_row)
+
+        ops_row = QHBoxLayout()
+        btn_up = QPushButton("▲ Subir")
+        btn_up.clicked.connect(lambda: self._move_chapter(-1))
+        btn_down = QPushButton("▼ Bajar")
+        btn_down.clicked.connect(lambda: self._move_chapter(1))
+        btn_remove = QPushButton("🗑️ Quitar seleccionado")
+        btn_remove.clicked.connect(self._on_remove_chapter)
+        btn_reset_phase = QPushButton("↺ Mínimos por defecto de fase")
+        btn_reset_phase.clicked.connect(self._on_reset_phase_defaults)
+
+        ops_row.addWidget(btn_up)
+        ops_row.addWidget(btn_down)
+        ops_row.addWidget(btn_remove)
+        ops_row.addStretch()
+        ops_row.addWidget(btn_reset_phase)
+        layout.addLayout(ops_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._current_key: str = ""
+        self._reload_chapter_list()
+
+    def _get_selected_phase_key(self) -> str:
+        data = self.combo_phase.currentData()
+        return str(data) if data else "proyecto_basico"
+
+    def _reload_chapter_list(self):
+        self._current_key = self._get_selected_phase_key()
+        self.list_chapters.clear()
+        chapters = self._working_chapters.get(self._current_key, [])
+        base_min = set(self.config.DEFAULT_PHASE_CHAPTERS.get(self._current_key, []))
+
+        for ch in chapters:
+            label = self._working_labels.get(ch) or self.config.DEFAULT_SECTION_LABELS.get(
+                ch, ch.replace("_", " ").upper()
+            )
+            tag = "  [Mínimo]" if ch in base_min else ""
+            item = QListWidgetItem(f"{label}  ({ch}){tag}")
+            item.setData(Qt.ItemDataRole.UserRole, ch)
+            self.list_chapters.addItem(item)
+
+        if self.list_chapters.count() > 0:
+            self.list_chapters.setCurrentRow(0)
+
+    def _on_phase_changed(self, _index: int):
+        self._reload_chapter_list()
+
+    def _on_add_chapter(self):
+        raw = self.txt_new_chapter.text().strip()
+        if not raw:
+            return
+        key = sanitize_section_key(raw)
+        if not key or key == self.config.ATTACHMENTS_SECTION:
+            QMessageBox.warning(self, "Aviso", "Nombre de capítulo no válido o reservado.")
+            return
+        chapters = self._working_chapters.setdefault(self._current_key, [])
+        if key in chapters:
+            QMessageBox.information(self, "Aviso", "Ese capítulo ya está asignado a esta fase.")
+            return
+        chapters.append(key)
+        self._working_labels[key] = raw.upper()
+        self.txt_new_chapter.clear()
+        self._reload_chapter_list()
+        self.list_chapters.setCurrentRow(len(chapters) - 1)
+
+    def _move_chapter(self, delta: int):
+        row = self.list_chapters.currentRow()
+        chapters = self._working_chapters.get(self._current_key, [])
+        new_row = row + delta
+        if 0 <= row < len(chapters) and 0 <= new_row < len(chapters):
+            ch = chapters.pop(row)
+            chapters.insert(new_row, ch)
+            self._reload_chapter_list()
+            self.list_chapters.setCurrentRow(new_row)
+
+    def _on_remove_chapter(self):
+        row = self.list_chapters.currentRow()
+        chapters = self._working_chapters.get(self._current_key, [])
+        if not (0 <= row < len(chapters)):
+            return
+        ch = chapters[row]
+        base_min = set(self.config.DEFAULT_PHASE_CHAPTERS.get(self._current_key, []))
+        if ch in base_min:
+            QMessageBox.information(
+                self,
+                "Capítulo mínimo",
+                f"'{ch}' es un capítulo mínimo por defecto de esta fase y no puede eliminarse."
+            )
+            return
+        if len(chapters) <= 1:
+            QMessageBox.warning(self, "Aviso", "Cada fase debe conservar al menos un capítulo.")
+            return
+        chapters.pop(row)
+        self._reload_chapter_list()
+        if len(chapters) > 0:
+            self.list_chapters.setCurrentRow(min(row, len(chapters) - 1))
+
+    def _on_reset_phase_defaults(self):
+        defaults = self.config.DEFAULT_PHASE_CHAPTERS.get(
+            self._current_key, ["memoria", "planos"]
+        )
+        self._working_chapters[self._current_key] = list(defaults)
+        self._reload_chapter_list()
+
+    def get_result(self) -> Tuple[Dict[str, List[str]], Dict[str, str]]:
+        cleaned: Dict[str, List[str]] = {}
+        for pk, ch_list in self._working_chapters.items():
+            valid = [c for c in ch_list if c and c != self.config.ATTACHMENTS_SECTION]
+            cleaned[pk] = valid if valid else ["memoria", "planos"]
+        return cleaned, dict(self._working_labels)
+
+
+class PhaseTabBar(QTabBar):
+    """
+    Barra de pestañas de fases con una pestaña '+' fija al final para añadir fases
+    y cierre de pestañas adicionales cuando existe más de una fase.
+    """
+    add_phase_requested = Signal(QPoint)
+    phase_selected = Signal(str)
+    close_phase_requested = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setExpanding(False)
+        self.setMovable(False)
+        self.setTabsClosable(True)
+        self.currentChanged.connect(self._on_current_changed)
+        self.tabCloseRequested.connect(self._on_tab_close_requested)
+        self._plus_index: int = -1
+
+    def rebuild_tabs(self, phases: List[PhaseCompilation], active_phase_key: str) -> None:
+        self.blockSignals(True)
+        while self.count() > 0:
+            self.removeTab(0)
+
+        active_tab_idx = 0
+        for idx, phase in enumerate(phases):
+            self.addTab(phase.phase_title)
+            self.setTabData(idx, phase.phase_key)
+            if phase.phase_key == active_phase_key:
+                active_tab_idx = idx
+            # Ocultar botón de cerrar en la pestaña '+' o si solo hay una fase
+            if len(phases) <= 1:
+                self.setTabButton(idx, QTabBar.ButtonPosition.RightSide, None)
+
+        plus_idx = self.addTab("+")
+        self._plus_index = plus_idx
+        self.setTabData(plus_idx, "__ADD_PHASE__")
+        self.setTabToolTip(plus_idx, "Añadir nueva fase documental...")
+        self.setTabButton(plus_idx, QTabBar.ButtonPosition.RightSide, None)
+
+        self.setCurrentIndex(active_tab_idx)
+        self.blockSignals(False)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx = self.tabAt(event.position().toPoint())
+            if idx == self._plus_index:
+                rect = self.tabRect(idx)
+                pos_global = self.mapToGlobal(QPoint(rect.left(), rect.bottom()))
+                self.add_phase_requested.emit(pos_global)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def _on_current_changed(self, index: int):
+        if index < 0 or index == self._plus_index:
+            if self._plus_index > 0:
+                self.setCurrentIndex(0)
+            return
+        key = self.tabData(index)
+        if key and key != "__ADD_PHASE__":
+            self.phase_selected.emit(str(key))
+
+    def _on_tab_close_requested(self, index: int):
+        if index < 0 or index == self._plus_index:
+            return
+        key = self.tabData(index)
+        if key and key != "__ADD_PHASE__":
+            self.close_phase_requested.emit(str(key))
 
 
 class DocumentStackWidget(QListWidget):
@@ -1640,6 +2259,30 @@ QToolBar QToolButton:hover {
     background-color: #323846;
     border-color: #4f8ff7;
 }
+QTabBar {
+    background-color: #1b1e24;
+    border-bottom: 1px solid #2d323e;
+}
+QTabBar::tab {
+    background-color: #222630;
+    color: #94a3b8;
+    border: 1px solid #2d323e;
+    border-bottom: none;
+    border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
+    padding: 8px 16px;
+    margin-right: 3px;
+    font-weight: 500;
+}
+QTabBar::tab:selected {
+    background-color: #2563eb;
+    color: #ffffff;
+    font-weight: 700;
+}
+QTabBar::tab:hover:!selected {
+    background-color: #2c313d;
+    color: #e2e8f0;
+}
 QFrame#KpiCard {
     background-color: #1e2128;
     border: 1px solid #2d323e;
@@ -1777,14 +2420,14 @@ QLabel#ErrorBadge {
     font-size: 10px;
     font-weight: 700;
 }
-QLineEdit {
+QLineEdit, QComboBox {
     background-color: #14161b;
     color: #f8fafc;
     border: 1px solid #374151;
     border-radius: 5px;
     padding: 4px 8px;
 }
-QLineEdit:focus {
+QLineEdit:focus, QComboBox:focus {
     border-color: #3b82f6;
 }
 QPushButton {
@@ -1860,7 +2503,7 @@ class APCMainWindow(QMainWindow):
         self.current_section: str = self.config.get_sections()[0]
         self.worker: Optional[PDFCompilerWorker] = None
 
-        self.setWindowTitle("APC - Compilador de Proyectos de Arquitectura (CTE)")
+        self.setWindowTitle("CROAR - Compilador de Proyectos de Arquitectura")
         self.resize(1240, 780)
         self.setAcceptDrops(True)
 
@@ -1878,8 +2521,14 @@ class APCMainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(14, 12, 14, 10)
-        root_layout.setSpacing(12)
+        root_layout.setContentsMargins(14, 10, 14, 10)
+        root_layout.setSpacing(10)
+
+        self.phase_tab_bar = PhaseTabBar()
+        self.phase_tab_bar.add_phase_requested.connect(self._show_add_phase_menu)
+        self.phase_tab_bar.phase_selected.connect(self._on_phase_tab_selected)
+        self.phase_tab_bar.close_phase_requested.connect(self._on_close_phase_requested)
+        root_layout.addWidget(self.phase_tab_bar)
 
         kpi_layout = QHBoxLayout()
         kpi_layout.setSpacing(12)
@@ -1982,7 +2631,7 @@ class APCMainWindow(QMainWindow):
         self.progress_bar.setFixedWidth(220)
         self.progress_bar.setTextVisible(True)
 
-        self.btn_compile = QPushButton("⚙ COMPILAR PROYECTO PDF")
+        self.btn_compile = QPushButton("⚙ COMPILAR FASE PDF")
         self.btn_compile.setObjectName("SuccessBtn")
         self.btn_compile.clicked.connect(self._action_compile_pdf)
 
@@ -1996,9 +2645,72 @@ class APCMainWindow(QMainWindow):
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage(f"Listo. Log en: {self.log_path.name}")
 
+    # --- Gestión de pestañas de fase ---
+
+    def _show_add_phase_menu(self, global_pos: QPoint):
+        menu = QMenu(self)
+        act_ante = menu.addAction("Anteproyecto")
+        act_ante.triggered.connect(lambda: self._create_phase_and_select("anteproyecto", "Anteproyecto"))
+
+        act_basico = menu.addAction("Proyecto Básico")
+        act_basico.triggered.connect(lambda: self._create_phase_and_select("proyecto_basico", "Proyecto Básico"))
+
+        act_ejec = menu.addAction("Proyecto de Ejecución")
+        act_ejec.triggered.connect(lambda: self._create_phase_and_select("proyecto_ejecucion", "Proyecto de Ejecución"))
+
+        menu.addSeparator()
+        act_custom = menu.addAction("Otra fase...")
+        act_custom.triggered.connect(self._action_create_custom_phase)
+
+        menu.exec(global_pos)
+
+    def _create_phase_and_select(self, phase_key: str, phase_title: str):
+        created = self.config.create_phase(phase_key, phase_title)
+        if created:
+            secs = self.config.get_sections(created)
+            self.current_section = secs[0] if secs else "memoria"
+            self._refresh_all()
+            self.status_bar.showMessage(f"Fase '{created.phase_title}' creada.")
+
+    def _action_create_custom_phase(self):
+        title, ok = QInputDialog.getText(
+            self, "Nueva Fase Documental", "Nombre de la fase (ej. Dirección de Obra, Modificado):"
+        )
+        if ok and title.strip():
+            key = sanitize_section_key(title)
+            self._create_phase_and_select(key, title.strip())
+
+    def _on_phase_tab_selected(self, phase_key: str):
+        if phase_key and phase_key != self.config.active_phase_key:
+            self.config.active_phase_key = phase_key
+            secs = self.config.get_sections()
+            if self.current_section not in secs and secs:
+                self.current_section = secs[0]
+            self._refresh_all()
+            self.status_bar.showMessage(f"Fase activa: {self.config.get_active_phase().phase_title}.")
+
+    def _on_close_phase_requested(self, phase_key: str):
+        phase = self.config.get_phase_by_key(phase_key)
+        if not phase or len(self.config.phases) <= 1:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Cerrar fase",
+            f"¿Cerrar la fase '{phase.phase_title}' y descartar su compilación en curso?"
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            if self.config.remove_phase(phase_key):
+                secs = self.config.get_sections()
+                if self.current_section not in secs and secs:
+                    self.current_section = secs[0]
+                self._refresh_all()
+                self.status_bar.showMessage(f"Fase '{phase.phase_title}' cerrada.")
+
+    # --- Menú de configuración (botón engranaje) ---
+
     def _show_pdf_settings_menu(self):
         """
-        Muestra el menú de configuración del PDF alineando su esquina inferior izquierda
+        Muestra el menú de configuración alineando su esquina inferior izquierda
         con la esquina superior izquierda del botón de configuración.
         """
         menu = QMenu(self)
@@ -2040,6 +2752,10 @@ class APCMainWindow(QMainWindow):
 
         menu.addSeparator()
 
+        act_phase_chapters = QAction("Capítulos por fase...", menu)
+        act_phase_chapters.triggered.connect(self._action_configure_phase_chapters)
+        menu.addAction(act_phase_chapters)
+
         act_meta = QAction("Metadatos...", menu)
         act_meta.triggered.connect(self._action_edit_pdf_metadata)
         menu.addAction(act_meta)
@@ -2048,6 +2764,43 @@ class APCMainWindow(QMainWindow):
         menu_size = menu.sizeHint()
         target_pos = QPoint(btn_top_left.x(), btn_top_left.y() - menu_size.height())
         menu.exec(target_pos)
+
+    def _action_configure_phase_chapters(self):
+        dlg = PhaseChaptersDialog(self.config, self.config.active_phase_key, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        new_phase_chapters, new_labels = dlg.get_result()
+        self.config.phase_chapters = new_phase_chapters
+        self.config.section_labels = new_labels
+
+        active_phase = self.config.get_active_phase()
+        target_for_active = list(self.config.get_phase_minimum_chapters(active_phase.phase_key))
+        for sec in self.config.get_main_sections(active_phase):
+            if sec not in target_for_active:
+                target_for_active.append(sec)
+
+        plan = self.config.plan_structure_migration(target_for_active, active_phase)
+        if plan.has_differences:
+            authorized = self._confirm_structure_migration_dialog(
+                plan=plan,
+                accept_label="Aplicar cambios",
+                reject_label="No cargar estructura",
+                context_intro=(
+                    f"La configuración de capítulos de '{active_phase.phase_title}' "
+                    "difiere de la estructura actual."
+                )
+            )
+            if not authorized:
+                self._refresh_all()
+                self.status_bar.showMessage("Capítulos por fase guardados sin modificar la estructura actual.")
+                return
+
+        self.config.apply_structure_migration(plan, active_phase)
+        if self.current_section not in self.config.documentos:
+            self.current_section = plan.first_target_section
+        self._refresh_all()
+        self.status_bar.showMessage("Capítulos mínimos por fase actualizados.")
 
     def _on_toggle_section_bookmarks(self, checked: bool):
         self.config.add_section_cover_bookmarks = checked
@@ -2126,6 +2879,7 @@ class APCMainWindow(QMainWindow):
         return card
 
     def _refresh_all(self):
+        self.phase_tab_bar.rebuild_tabs(self.config.phases, self.config.active_phase_key)
         self._refresh_tree()
         self._refresh_stack()
         self._refresh_kpis()
@@ -2389,7 +3143,7 @@ class APCMainWindow(QMainWindow):
                 act_clear = menu.addAction("🧹 Vaciar documentos del capítulo")
                 act_clear.triggered.connect(lambda: self._action_clear_section(sec))
 
-                if not self.config.is_protected_section(sec) and len(main_secs) > len(self.config.NATURAL_MAIN_SECTIONS):
+                if not self.config.is_protected_section(sec) and len(main_secs) > 1:
                     menu.addSeparator()
                     act_del = menu.addAction("🗑️ Eliminar capítulo")
                     act_del.triggered.connect(lambda: self._action_remove_section(sec))
@@ -2594,13 +3348,13 @@ class APCMainWindow(QMainWindow):
     def _action_restore_natural_order(self):
         self._execute_structure_restore(
             self.config.compute_natural_target_sections(),
-            "Orden natural CTE restaurado ('Adjuntos' al final)."
+            "Orden natural de fase restaurado ('Adjuntos' al final)."
         )
 
     def _action_restore_default_structure(self):
         self._execute_structure_restore(
             self.config.compute_default_target_sections(),
-            "Estructura de capítulos por defecto restaurada ('Adjuntos' al final)."
+            "Estructura de capítulos por defecto de la fase restaurada ('Adjuntos' al final)."
         )
 
     def _action_add_section(self):
@@ -2608,7 +3362,7 @@ class APCMainWindow(QMainWindow):
             self, "Nuevo Capítulo", "Nombre de la nueva sección (ej. anexos_calculo):"
         )
         if ok and name.strip():
-            key = name.strip().lower().replace(" ", "_")
+            key = sanitize_section_key(name)
             if key == self.config.ATTACHMENTS_SECTION:
                 QMessageBox.warning(self, "Aviso", "El nombre 'adjuntos' está reservado al final del proyecto.")
                 return
@@ -2625,7 +3379,7 @@ class APCMainWindow(QMainWindow):
             self, "Renombrar Capítulo", f"Nuevo nombre para '{old_sec}':", text=old_sec
         )
         if ok and name.strip():
-            new_key = name.strip().lower().replace(" ", "_")
+            new_key = sanitize_section_key(name)
             if self.config.rename_section(old_sec, name):
                 if self.current_section == old_sec:
                     self.current_section = new_key
@@ -2647,8 +3401,8 @@ class APCMainWindow(QMainWindow):
         if self.config.is_protected_section(sec):
             QMessageBox.information(
                 self,
-                "Capítulo obligatorio",
-                f"'{self.config.get_section_label(sec)}' forma parte de la estructura base y no puede eliminarse."
+                "Capítulo mínimo de fase",
+                f"'{self.config.get_section_label(sec)}' es un capítulo mínimo de esta fase y no puede eliminarse."
             )
             return
         reply = QMessageBox.question(
@@ -2769,9 +3523,10 @@ class APCMainWindow(QMainWindow):
         dlg.exec()
 
     def _action_verify_all_files(self):
-        for items in self.config.documentos.values():
-            for item in items:
-                item.refresh_metadata()
+        for phase in self.config.phases:
+            for items in phase.documentos.values():
+                for item in items:
+                    item.refresh_metadata()
         self._refresh_all()
         _, _, errors, _ = self.config.get_summary_stats()
         if errors == 0:
@@ -2783,11 +3538,12 @@ class APCMainWindow(QMainWindow):
 
     def _action_new_project(self):
         reply = QMessageBox.question(
-            self, "Nuevo Proyecto", "¿Reiniciar la estructura a los valores por defecto del CTE?"
+            self, "Nuevo Proyecto", "¿Reiniciar el proyecto y sus fases a los valores por defecto?"
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.config.reset_to_default()
-            self.current_section = self.config.get_sections()[0]
+            secs = self.config.get_sections()
+            self.current_section = secs[0] if secs else "memoria"
             self._refresh_all()
             self.status_bar.showMessage("Nuevo proyecto iniciado.")
 
@@ -2809,7 +3565,18 @@ class APCMainWindow(QMainWindow):
     def _load_json_path(self, path: str):
         try:
             bundle = self.config.parse_json_bundle(path)
-            plan = self.config.plan_structure_migration(bundle.target_main_sections)
+            active_loaded = next(
+                (p for p in bundle.phases if p.phase_key == bundle.active_phase_key),
+                bundle.phases[0]
+            )
+            target_main = [
+                k for k in active_loaded.documentos.keys()
+                if k != self.config.ATTACHMENTS_SECTION
+            ]
+            if not target_main:
+                target_main = list(self.config.get_phase_minimum_chapters(active_loaded.phase_key))
+
+            plan = self.config.plan_structure_migration(target_main)
 
             if plan.has_differences:
                 authorized = self._confirm_structure_migration_dialog(
@@ -2828,8 +3595,9 @@ class APCMainWindow(QMainWindow):
                     return
 
             self.config.apply_loaded_json_bundle(bundle, plan)
-            if self.current_section not in self.config.documentos:
-                self.current_section = self.config.get_sections()[0]
+            secs = self.config.get_sections()
+            if self.current_section not in secs and secs:
+                self.current_section = secs[0]
             self._refresh_all()
             self.status_bar.showMessage(f"Configuración cargada: {path}")
         except Exception as e:
@@ -2880,9 +3648,10 @@ class APCMainWindow(QMainWindow):
             )
             return
 
-        default_pdf = f"{self.config.project_name}_Compilado.pdf"
+        phase_slug = sanitize_section_key(self.config.get_active_phase().phase_title)
+        default_pdf = f"{self.config.project_name}_{phase_slug}_Compilado.pdf"
         out_path, _ = QFileDialog.getSaveFileName(
-            self, "Guardar Proyecto Compilado PDF", default_pdf, "Archivo PDF (*.pdf)"
+            self, "Guardar Fase Compilada PDF", default_pdf, "Archivo PDF (*.pdf)"
         )
         if not out_path:
             return
@@ -2908,8 +3677,8 @@ class APCMainWindow(QMainWindow):
             self.status_bar.showMessage(f"Compilación exitosa: {info} ({page_count} páginas).")
             QMessageBox.information(
                 self,
-                "Proyecto Compilado",
-                f"El proyecto se ha compilado correctamente.\n\n"
+                "Fase Compilada",
+                f"La fase se ha compilado correctamente.\n\n"
                 f"Archivo: {info}\n"
                 f"Total páginas: {page_count}"
             )

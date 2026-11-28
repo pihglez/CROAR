@@ -2,7 +2,7 @@
 
 
 a = Analysis(
-    ['apc.py'],
+    ['croar.py'],
     pathex=[],
     binaries=[],
     datas=[],
@@ -22,7 +22,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="CROAR - Compilador de pROyectos de ARquitectura",
+    name="CROAR",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
