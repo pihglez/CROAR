@@ -22,7 +22,7 @@ Compilación PyInstaller:
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G."
 __version__="0.1.0"
-__date__   ="28/11/26"
+__date__   ="30/11/26"
 
 
 import io
@@ -91,7 +91,7 @@ LOG_PATH = setup_logging()
 import json
 import copy
 from dataclasses import dataclass, field
-from typing import List, Dict, Optional, Tuple, Any
+from typing import List, Dict, Callable, Optional, Tuple, Any
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import Destination, NameObject, TextStringObject
@@ -534,42 +534,52 @@ class ProjectConfig:
     """
     ATTACHMENTS_SECTION = "adjuntos"
 
+    DEFAULT_PHASE_TITLES: Dict[str, str] = {
+        "estudios_previos": "Estudios previos",
+        "anteproyecto": "Anteproyecto",
+        "proyecto_basico": "Proyecto básico",
+        "proyecto_ejecucion": "Proyecto de ejecución",
+    }
+
     DEFAULT_PHASE_CHAPTERS: Dict[str, List[str]] = {
+        "estudios_previos": [
+            "memoria_expositiva",
+            "estimacion_de_coste",
+            "croquis_dibujos",
+        ],
         "anteproyecto": [
-            "memoria",
-            "anexos_memoria",
-            "presupuesto",
+            "memoria_justificativa",
+            "avance_de_presupuesto",
             "planos",
         ],
         "proyecto_basico": [
             "memoria",
-            "anexos_memoria",
+            "anejos_a_la_memoria",
             "presupuesto",
             "planos",
         ],
         "proyecto_ejecucion": [
             "memoria",
-            "anexos_memoria",
-            "pliego",
+            "anejos_a_la_memoria",
+            "pliego_de_condiciones",
             "mediciones",
             "presupuesto",
             "planos",
         ],
     }
 
-    DEFAULT_PHASE_TITLES: Dict[str, str] = {
-        "anteproyecto": "Anteproyecto",
-        "proyecto_basico": "Proyecto Básico",
-        "proyecto_ejecucion": "Proyecto de Ejecución",
-    }
-
     DEFAULT_SECTION_LABELS: Dict[str, str] = {
+        "memoria_expositiva": "MEMORIA EXPOSITIVA",
+        "estimacion_de_coste": "ESTIMACIÓN DE COSTE",
+        "croquis_dibujos": "CROQUIS/DIBUJOS",
+        "memoria_justificativa": "MEMORIA JUSTIFICATIVA",
+        "avance_de_presupuesto": "AVANCE DE PRESUPUESTO",
+        "planos": "PLANOS",
         "memoria": "MEMORIA",
-        "anexos_memoria": "ANEJOS A LA MEMORIA",
-        "pliego": "PLIEGO",
+        "anejos_a_la_memoria": "ANEJOS A LA MEMORIA",
+        "pliego_de_condiciones": "PLIEGO DE CONDICIONES",
         "mediciones": "MEDICIONES",
         "presupuesto": "PRESUPUESTO",
-        "planos": "PLANOS",
         "adjuntos": "ADJUNTOS (NO VISABLES)",
     }
 
@@ -582,7 +592,134 @@ class ProjectConfig:
         }
         self.phases: List[PhaseCompilation] = []
         self.active_phase_key: str = "proyecto_basico"
+        self.allow_non_cte_chapters: bool = True
+        self.copy_structure_on_new_phase: bool = False
+        self.compilation_count: int = 0
+        self.last_compilation_date: str = ""
+        self.phase_tab_order: List[str] = []
+        self.active_chapter_key: Optional[str] = None
         self.reset_to_default()
+
+    def _init_behavior_flags(self) -> None:
+        if not hasattr(self, "allow_non_cte_chapters"):
+            self.allow_non_cte_chapters = True
+        if not hasattr(self, "copy_structure_on_new_phase"):
+            self.copy_structure_on_new_phase = False
+
+    def get_predefined_chapters_for_phase(self, phase_key: str) -> Optional[List[str]]:
+        clean_key = sanitize_section_key(phase_key)
+        base = self.DEFAULT_PHASE_CHAPTERS.get(clean_key)
+        return list(base) if base is not None else None
+
+    def is_phase_structure_cte(self, phase: Optional[PhaseCompilation] = None) -> bool:
+        """
+        True si el conjunto de capítulos principales de la fase coincide exactamente
+        con los preconfigurados para esa fase (independientemente del orden).
+        False en fases personalizadas o si se añaden/quitan/renombran capítulos.
+        """
+        target = phase if phase is not None else self.get_active_phase()
+        if getattr(target, "is_custom", False):
+            return False
+        predef = self.get_predefined_chapters_for_phase(target.phase_key)
+        if not predef:
+            return False
+        current_main = {
+            sanitize_section_key(k)
+            for k in target.documentos.keys()
+            if sanitize_section_key(k) != self.ATTACHMENTS_SECTION
+        }
+        return current_main == {sanitize_section_key(k) for k in predef}
+
+    def _merge_duplicate_sections_in_docs(
+        self,
+        docs: Dict[str, List[DocumentItem]],
+        labels: Dict[str, str],
+    ) -> Dict[str, List[DocumentItem]]:
+        """
+        Normaliza claves, une documentos de capítulos duplicados en la primera aparición
+        conservando el orden de sus documentos y elimina capítulos duplicados vacíos.
+        """
+        merged: Dict[str, List[DocumentItem]] = {}
+        seen_keys: List[str] = []
+
+        for raw_sec, items in docs.items():
+            key = sanitize_section_key(str(raw_sec))
+            if not key:
+                continue
+            if key not in seen_keys:
+                seen_keys.append(key)
+                merged[key] = []
+                if key not in labels:
+                    labels[key] = str(raw_sec).strip().upper()
+
+            for item in items or []:
+                merged[key].append(item)
+
+        cleaned: Dict[str, List[DocumentItem]] = {}
+        for k in seen_keys:
+            if k == self.ATTACHMENTS_SECTION:
+                continue
+            cleaned[k] = merged.get(k, [])
+
+        cleaned[self.ATTACHMENTS_SECTION] = merged.get(self.ATTACHMENTS_SECTION, [])
+        return cleaned
+
+    def _rescue_doc_to_attachments(
+        self,
+        doc_item: DocumentItem,
+        theoretical_chapter: str,
+        att_list: List[DocumentItem],
+    ) -> None:
+        """
+        Garantiza que ningún archivo referenciado en el JSON quede fuera: lo envía
+        a 'adjuntos' anotando cuál era teóricamente su capítulo.
+        """
+        origin_label = self.get_section_label(theoretical_chapter) or theoretical_chapter.upper()
+        tag = f"[Cap. origen: {origin_label}]"
+        current_desc = (doc_item.description or "").strip()
+        if tag not in current_desc:
+            doc_item.description = f"{tag} {current_desc}".strip()
+        att_list.append(doc_item)
+
+    def enforce_non_cte_policy_on_phase(
+        self,
+        phase: PhaseCompilation,
+        allow_conversion_callback=None,
+    ) -> bool:
+        """
+        Verifica si la fase contiene capítulos NO-CTE cuando `allow_non_cte_chapters` es False.
+        Si `allow_conversion_callback` devuelve True, convierte la fase a NO-CTE.
+        Si devuelve False o no hay callback, filtra los capítulos NO-CTE y rescata sus
+        documentos a `adjuntos` con etiqueta del capítulo teórico.
+        """
+        self._init_behavior_flags()
+        if self.allow_non_cte_chapters or self.is_phase_structure_cte(phase):
+            return True
+
+        predef = self.get_predefined_chapters_for_phase(phase.phase_key) or []
+        allowed_set = {sanitize_section_key(k) for k in predef}
+        non_cte_secs = [
+            sec for sec in phase.documentos.keys()
+            if sanitize_section_key(sec) != self.ATTACHMENTS_SECTION
+            and sanitize_section_key(sec) not in allowed_set
+        ]
+        if not non_cte_secs:
+            return True
+
+        if callable(allow_conversion_callback) and allow_conversion_callback(phase, non_cte_secs):
+            phase.is_custom = True
+            return True
+
+        att_list = phase.documentos.setdefault(self.ATTACHMENTS_SECTION, [])
+        for sec in non_cte_secs:
+            for doc in phase.documentos.pop(sec, []):
+                self._rescue_doc_to_attachments(doc, sec, att_list)
+
+        for sec in predef:
+            phase.documentos.setdefault(sec, [])
+
+        self._normalize_order(phase)
+        return False
 
     def reset_to_default(self) -> None:
         self.project_name = "Proyecto_Arquitectura_CTE"
@@ -591,9 +728,17 @@ class ProjectConfig:
         self.phase_chapters = {
             k: list(v) for k, v in self.DEFAULT_PHASE_CHAPTERS.items()
         }
-        initial_phase = self._build_phase_instance("proyecto_basico", "Proyecto Básico")
+        initial_phase = self._build_phase_instance("proyecto_basico", "Proyecto básico")
+        initial_phase.is_custom = False
+        initial_phase.compilation_count = 0
+        initial_phase.last_compilation_date = ""
         self.phases = [initial_phase]
         self.active_phase_key = initial_phase.phase_key
+        self.phase_tab_order = [initial_phase.phase_key]
+        self.active_chapter_key = None
+        self.compilation_count = 0
+        self.last_compilation_date = ""
+        self._init_behavior_flags()
 
     def _build_phase_instance(self, phase_key: str, phase_title: Optional[str] = None) -> PhaseCompilation:
         key = sanitize_section_key(phase_key) or "fase_adicional"
@@ -603,11 +748,15 @@ class ProjectConfig:
         chapters = list(self.get_phase_minimum_chapters(key))
         docs: Dict[str, List[DocumentItem]] = {sec: [] for sec in chapters}
         docs[self.ATTACHMENTS_SECTION] = []
-        return PhaseCompilation(
+        phase_obj = PhaseCompilation(
             phase_key=key,
             phase_title=title,
             documentos=docs,
         )
+        phase_obj.is_custom = key not in self.DEFAULT_PHASE_TITLES
+        phase_obj.compilation_count = 0
+        phase_obj.last_compilation_date = ""
+        return phase_obj
 
     def get_phase_minimum_chapters(self, phase_key: str) -> List[str]:
         key = sanitize_section_key(phase_key)
@@ -623,7 +772,7 @@ class ProjectConfig:
                 p.ensure_initialized(self.get_phase_minimum_chapters(p.phase_key), self.ATTACHMENTS_SECTION)
                 return p
         if not self.phases:
-            fallback = self._build_phase_instance("proyecto_basico", "Proyecto Básico")
+            fallback = self._build_phase_instance("proyecto_basico", "Proyecto básico")
             self.phases = [fallback]
         self.active_phase_key = self.phases[0].phase_key
         self.phases[0].ensure_initialized(
@@ -726,11 +875,14 @@ class ProjectConfig:
         self.get_active_phase().pdf_metadata = value
 
     def get_section_label(self, section: str) -> str:
+        clean = sanitize_section_key(section)
         if section in self.section_labels and self.section_labels[section]:
             return self.section_labels[section]
-        if section in self.DEFAULT_SECTION_LABELS:
-            return self.DEFAULT_SECTION_LABELS[section]
-        return section.replace("_", " ").upper()
+        if clean in self.section_labels and self.section_labels[clean]:
+            return self.section_labels[clean]
+        if clean in self.DEFAULT_SECTION_LABELS:
+            return self.DEFAULT_SECTION_LABELS[clean]
+        return clean.replace("_", " ").upper()
 
     def register_section_label(self, section_key: str, label: Optional[str] = None) -> None:
         key = sanitize_section_key(section_key)
@@ -878,9 +1030,6 @@ class ProjectConfig:
         """
         Analiza el cambio desde `current_docs` a `target_main_sections`.
         Los documentos en `adjuntos` nunca se mueven de `adjuntos`.
-        Si existen capítulos coincidentes, se conserva el orden previo en ellos y los
-        documentos de capítulos ausentes van al final del primer capítulo destino.
-        Si no existen similitudes, todos los documentos de capítulos van al primer capítulo destino.
         """
         clean_targets: List[str] = []
         for s in target_main_sections:
@@ -1087,10 +1236,14 @@ class ProjectConfig:
         return False
 
     def to_json_dict(self) -> dict:
+        self._init_behavior_flags()
         phases_payload: Dict[str, dict] = {}
         ordered_phases = self._get_phases_in_visual_order()
 
         for phase in ordered_phases:
+            phase.documentos = self._merge_duplicate_sections_in_docs(
+                phase.documentos, self.section_labels
+            )
             self._normalize_order(phase)
             phase_dict = phase.to_dict(self.ATTACHMENTS_SECTION)
             phase_dict["es_personalizada"] = bool(
@@ -1122,6 +1275,7 @@ class ProjectConfig:
                 "orden_pestanas_fases": [p.phase_key for p in ordered_phases],
                 "capitulo_activo": active_chapter,
                 "orden_capitulos_fase_activa": self.get_main_sections(active),
+                "permitir_capitulos_no_cte": bool(getattr(self, "allow_non_cte_chapters", True)),
                 "traer_estructura_al_crear_fase": bool(
                     getattr(self, "copy_structure_on_new_phase", False)
                 ),
@@ -1131,7 +1285,6 @@ class ProjectConfig:
                 "ultima_compilacion": str(getattr(self, "last_compilation_date", "") or ""),
             },
             "fases": phases_payload,
-            # Claves de compatibilidad con la fase activa
             "opciones": {
                 "marcadores_seccion": active.add_section_cover_bookmarks,
                 "marcadores_archivo": active.add_file_bookmarks,
@@ -1153,23 +1306,33 @@ class ProjectConfig:
             json.dump(self.to_json_dict(), f, indent=4, ensure_ascii=False)
         self.config_file_path = target
 
-    def _parse_section_docs(self, raw_docs: dict, base_dir: Path) -> Dict[str, List[DocumentItem]]:
+    def _parse_section_docs(
+        self,
+        raw_docs: dict,
+        base_dir: Path,
+        labels: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, List[DocumentItem]]:
         if not isinstance(raw_docs, dict) or not raw_docs:
             raise ValueError("La estructura 'documentos' debe ser un objeto JSON con al menos una sección.")
         parsed: Dict[str, List[DocumentItem]] = {}
+        target_labels = labels if labels is not None else self.section_labels
+
         for section_key, items_list in raw_docs.items():
             if not isinstance(items_list, list):
                 raise ValueError(f"La sección '{section_key}' debe contener una lista de documentos.")
-            key_clean = sanitize_section_key(section_key)
+            key_clean = sanitize_section_key(str(section_key))
             if not key_clean:
                 continue
-            parsed[key_clean] = [
-                DocumentItem.from_raw(entry, base_dir=base_dir)
-                for entry in items_list
-            ]
+            if key_clean not in target_labels:
+                target_labels[key_clean] = str(section_key).strip().upper()
+            bucket = parsed.setdefault(key_clean, [])
+            for entry in items_list:
+                bucket.append(DocumentItem.from_raw(entry, base_dir=base_dir))
+
         if self.ATTACHMENTS_SECTION not in parsed:
             parsed[self.ATTACHMENTS_SECTION] = []
-        return parsed
+
+        return self._merge_duplicate_sections_in_docs(parsed, target_labels)
 
     def parse_json_bundle(self, path: str) -> LoadedJsonBundle:
         """Lee y valida un JSON de configuración (multifase o legado) sin mutar el estado."""
@@ -1196,16 +1359,17 @@ class ProjectConfig:
         if isinstance(raw_phase_chapters, dict):
             for pk, ch_list in raw_phase_chapters.items():
                 if isinstance(ch_list, list):
-                    clean_list = [
-                        sanitize_section_key(str(c))
-                        for c in ch_list
-                        if sanitize_section_key(str(c)) and sanitize_section_key(str(c)) != self.ATTACHMENTS_SECTION
-                    ]
+                    clean_list: List[str] = []
+                    for c in ch_list:
+                        ck = sanitize_section_key(str(c))
+                        if ck and ck != self.ATTACHMENTS_SECTION and ck not in clean_list:
+                            clean_list.append(ck)
                     if clean_list:
                         chapters_map[sanitize_section_key(str(pk))] = clean_list
 
         vis_raw = data.get("organizacion_visual")
         vis_dict = vis_raw if isinstance(vis_raw, dict) else {}
+        allow_non_cte = bool(vis_dict.get("permitir_capitulos_no_cte", True))
         copy_on_new_phase = bool(vis_dict.get("traer_estructura_al_crear_fase", False))
         active_chapter_key = (
             sanitize_section_key(str(vis_dict["capitulo_activo"]))
@@ -1231,7 +1395,9 @@ class ProjectConfig:
                     or self.DEFAULT_PHASE_TITLES.get(p_key)
                     or p_key.replace("_", " ").title()
                 )
-                p_docs = self._parse_section_docs(p_data.get("documentos", {}), base_dir=base_dir)
+                p_docs = self._parse_section_docs(
+                    p_data.get("documentos", {}), base_dir=base_dir, labels=labels
+                )
 
                 cap_order = p_data.get("orden_capitulos")
                 if isinstance(cap_order, list) and cap_order:
@@ -1270,7 +1436,7 @@ class ProjectConfig:
         else:
             if "documentos" not in data:
                 raise ValueError("El archivo JSON no contiene 'fases' ni la clave raíz 'documentos'.")
-            p_docs = self._parse_section_docs(data["documentos"], base_dir=base_dir)
+            p_docs = self._parse_section_docs(data["documentos"], base_dir=base_dir, labels=labels)
             opts = data.get("opciones", {})
             active_key = sanitize_section_key(str(data.get("fase_activa", "proyecto_ejecucion"))) or "proyecto_ejecucion"
             p_title = self.DEFAULT_PHASE_TITLES.get(active_key, active_key.replace("_", " ").title())
@@ -1321,6 +1487,7 @@ class ProjectConfig:
             section_labels=labels,
             active_phase_key=active_phase_key,
         )
+        setattr(bundle, "allow_non_cte_chapters", allow_non_cte)
         setattr(bundle, "copy_structure_on_new_phase", copy_on_new_phase)
         setattr(bundle, "phase_tab_order", clean_tab_order)
         setattr(bundle, "active_chapter_key", active_chapter_key)
@@ -1331,12 +1498,13 @@ class ProjectConfig:
     def apply_loaded_json_bundle(
         self,
         bundle: LoadedJsonBundle,
-        plan: StructureMigrationPlan
+        plan: StructureMigrationPlan,
+        non_cte_conversion_callback=None,
     ) -> None:
         """
         Aplica la configuración JSON, restaura organización visual e historial de
-        compilación y migra los documentos existentes de la fase activa respetando
-        `adjuntos` y el plan de similitud/migración.
+        compilación, fusiona duplicados, aplica la política CTE / NO-CTE y rescata
+        a `adjuntos` cualquier archivo que no encaje en la estructura resultante.
         """
         prev_docs = copy.deepcopy(self.get_active_phase().documentos)
         self.project_name = bundle.project_name
@@ -1345,7 +1513,9 @@ class ProjectConfig:
         self.phases = copy.deepcopy(bundle.phases)
         self.active_phase_key = bundle.active_phase_key
 
-        # Transferir organización visual e historial de compilación desde LoadedJsonBundle
+        self.allow_non_cte_chapters = bool(
+            getattr(bundle, "allow_non_cte_chapters", True)
+        )
         self.copy_structure_on_new_phase = bool(
             getattr(bundle, "copy_structure_on_new_phase", False)
         )
@@ -1377,11 +1547,13 @@ class ProjectConfig:
             phase.last_compilation_date = str(
                 getattr(src_phase if src_phase is not None else phase, "last_compilation_date", "") or ""
             )
+            phase.documentos = self._merge_duplicate_sections_in_docs(
+                phase.documentos, self.section_labels
+            )
 
         self.phases = self._get_phases_in_visual_order()
 
         target_phase = self.get_active_phase()
-        # Si la fase activa cargada no tenía documentos propios y había documentos previos, migrarlos
         has_any_loaded_doc = any(
             len(items) > 0
             for sec, items in target_phase.documentos.items()
@@ -1401,6 +1573,10 @@ class ProjectConfig:
             target_phase.documentos[self.ATTACHMENTS_SECTION] = copy.deepcopy(prev_adj)
 
         for phase in self.phases:
+            self.enforce_non_cte_policy_on_phase(
+                phase,
+                allow_conversion_callback=non_cte_conversion_callback,
+            )
             self._normalize_order(phase)
 
         self.config_file_path = bundle.config_file_path
@@ -1797,24 +1973,39 @@ class MetadataDialog(QDialog):
 
 class PhaseChaptersDialog(QDialog):
     """
-    Ventana auxiliar para asignar los capítulos mínimos (u otros nuevos)
-    a cada una de las fases del proyecto.
+    Ventana auxiliar para asignar y ordenar los capítulos mínimos (u otros nuevos)
+    a cada una de las fases del proyecto, respetando la política CTE / NO-CTE.
     """
 
-    def __init__(self, config: ProjectConfig, current_phase_key: str, parent=None):
+    def __init__(
+        self,
+        config: "ProjectConfig",
+        current_phase_key: str,
+        convert_to_non_cte_callback: Optional[Callable[[str], bool]] = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.config = config
+        self.convert_to_non_cte_callback = convert_to_non_cte_callback
+        self._converted_phases: set[str] = set()
+
         self.setWindowTitle("Capítulos mínimos por fase")
-        self.resize(540, 440)
+        self.resize(560, 460)
 
         # Copia de trabajo de capítulos por fase y etiquetas
         self._working_chapters: Dict[str, List[str]] = {
-            k: list(v) for k, v in config.phase_chapters.items()
+            sanitize_section_key(k): [
+                sanitize_section_key(c)
+                for c in v
+                if sanitize_section_key(c) and sanitize_section_key(c) != self.config.ATTACHMENTS_SECTION
+            ]
+            for k, v in config.phase_chapters.items()
         }
         for phase in config.phases:
-            if phase.phase_key not in self._working_chapters:
-                self._working_chapters[phase.phase_key] = list(
-                    config.get_phase_minimum_chapters(phase.phase_key)
+            pk = sanitize_section_key(phase.phase_key)
+            if pk not in self._working_chapters or not self._working_chapters[pk]:
+                self._working_chapters[pk] = list(
+                    config.get_phase_minimum_chapters(pk)
                 )
         self._working_labels: Dict[str, str] = dict(config.section_labels)
 
@@ -1822,7 +2013,7 @@ class PhaseChaptersDialog(QDialog):
         layout.setSpacing(10)
 
         lbl_info = QLabel(
-            "Seleccione una fase para definir sus capítulos mínimos u otros nuevos. "
+            "Seleccione una fase para definir o reordenar sus capítulos. "
             "Los capítulos marcados como [Mínimo] no pueden eliminarse dentro de esa fase."
         )
         lbl_info.setWordWrap(True)
@@ -1833,20 +2024,22 @@ class PhaseChaptersDialog(QDialog):
         phase_row.addWidget(QLabel("Fase:"))
         self.combo_phase = QComboBox()
         phase_items: List[Tuple[str, str]] = []
-        seen_keys: set = set()
+        seen_keys: set[str] = set()
         for p in config.phases:
-            phase_items.append((p.phase_key, p.phase_title))
-            seen_keys.add(p.phase_key)
+            pk = sanitize_section_key(p.phase_key)
+            phase_items.append((pk, p.phase_title))
+            seen_keys.add(pk)
         for pk in self._working_chapters.keys():
             if pk not in seen_keys:
                 title = config.DEFAULT_PHASE_TITLES.get(pk, pk.replace("_", " ").title())
                 phase_items.append((pk, title))
                 seen_keys.add(pk)
 
+        target_pk = sanitize_section_key(current_phase_key)
         selected_idx = 0
         for idx, (pk, ptitle) in enumerate(phase_items):
             self.combo_phase.addItem(f"{ptitle} ({pk})", pk)
-            if pk == current_phase_key:
+            if pk == target_pk:
                 selected_idx = idx
         self.combo_phase.setCurrentIndex(selected_idx)
         self.combo_phase.currentIndexChanged.connect(self._on_phase_changed)
@@ -1891,6 +2084,7 @@ class PhaseChaptersDialog(QDialog):
         add_row = QHBoxLayout()
         self.txt_new_chapter = QLineEdit()
         self.txt_new_chapter.setPlaceholderText("Nuevo capítulo (ej. seguridad_salud o mediciones)...")
+        self.txt_new_chapter.returnPressed.connect(self._on_add_chapter)
         btn_add = QPushButton("+ Añadir capítulo")
         btn_add.clicked.connect(self._on_add_chapter)
         add_row.addWidget(self.txt_new_chapter, stretch=1)
@@ -1902,6 +2096,8 @@ class PhaseChaptersDialog(QDialog):
         btn_up.clicked.connect(lambda: self._move_chapter(-1))
         btn_down = QPushButton("▼ Bajar")
         btn_down.clicked.connect(lambda: self._move_chapter(1))
+        btn_rename = QPushButton("✏️ Renombrar")
+        btn_rename.clicked.connect(self._on_rename_chapter)
         btn_remove = QPushButton("🗑️ Quitar seleccionado")
         btn_remove.clicked.connect(self._on_remove_chapter)
         btn_reset_phase = QPushButton("↺ Mínimos por defecto de fase")
@@ -1909,6 +2105,7 @@ class PhaseChaptersDialog(QDialog):
 
         ops_row.addWidget(btn_up)
         ops_row.addWidget(btn_down)
+        ops_row.addWidget(btn_rename)
         ops_row.addWidget(btn_remove)
         ops_row.addStretch()
         ops_row.addWidget(btn_reset_phase)
@@ -1926,48 +2123,148 @@ class PhaseChaptersDialog(QDialog):
 
     def _get_selected_phase_key(self) -> str:
         data = self.combo_phase.currentData()
-        return str(data) if data else "proyecto_basico"
+        return sanitize_section_key(str(data)) if data else "proyecto_basico"
 
-    def _reload_chapter_list(self):
+    def _get_selected_phase_title(self) -> str:
+        text = self.combo_phase.currentText().strip()
+        if " (" in text and text.endswith(")"):
+            return text.rsplit(" (", 1)[0].strip()
+        return text or self.config.DEFAULT_PHASE_TITLES.get(
+            self._current_key, self._current_key.replace("_", " ").title()
+        )
+
+    def _reload_chapter_list(self) -> None:
         self._current_key = self._get_selected_phase_key()
         self.list_chapters.clear()
-        chapters = self._working_chapters.get(self._current_key, [])
+        chapters = self._working_chapters.setdefault(self._current_key, [])
         base_min = set(self.config.DEFAULT_PHASE_CHAPTERS.get(self._current_key, []))
 
         for ch in chapters:
-            label = self._working_labels.get(ch) or self.config.DEFAULT_SECTION_LABELS.get(
-                ch, ch.replace("_", " ").upper()
+            clean_ch = sanitize_section_key(ch)
+            label = (
+                self._working_labels.get(clean_ch)
+                or self.config.DEFAULT_SECTION_LABELS.get(clean_ch)
+                or clean_ch.replace("_", " ").upper()
             )
-            tag = "  [Mínimo]" if ch in base_min else ""
-            item = QListWidgetItem(f"{label}  ({ch}){tag}")
-            item.setData(Qt.ItemDataRole.UserRole, ch)
+            tag = "  [Mínimo]" if clean_ch in base_min else ""
+            item = QListWidgetItem(f"{label}  ({clean_ch}){tag}")
+            item.setData(Qt.ItemDataRole.UserRole, clean_ch)
             self.list_chapters.addItem(item)
 
         if self.list_chapters.count() > 0:
             self.list_chapters.setCurrentRow(0)
 
-    def _on_phase_changed(self, _index: int):
+    def _on_phase_changed(self, _index: int) -> None:
         self._reload_chapter_list()
 
-    def _on_add_chapter(self):
-        raw = self.txt_new_chapter.text().strip()
+    def _is_chapter_allowed_under_policy(self, key: str, raw_label: str) -> bool:
+        """
+        Devuelve True si el capítulo puede añadirse/renombrarse con la política actual.
+        Si `allow_non_cte_chapters` es False y el capítulo no pertenece a los predefinidos
+        de la fase seleccionada, permite convertir la fase a NO-CTE o cancelar la operación.
+        """
+        clean_key = sanitize_section_key(key)
+        if not clean_key or clean_key == self.config.ATTACHMENTS_SECTION:
+            return False
+
+        if bool(getattr(self.config, "allow_non_cte_chapters", True)):
+            return True
+
+        predef = self.config.get_predefined_chapters_for_phase(self._current_key) or []
+        allowed_keys = {sanitize_section_key(c) for c in predef}
+        if allowed_keys and clean_key in allowed_keys:
+            return True
+
+        phase_title = self._get_selected_phase_title()
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Icon.Warning)
+        msg.setWindowTitle("Capítulo NO-CTE no permitido")
+        msg.setText(
+            f"El capítulo '{raw_label.strip()}' no forma parte de la estructura CTE "
+            f"definida para '{phase_title}', y la opción 'Permitir capítulos no-CTE' "
+            "está desactivada.\n\n"
+            "¿Desea convertir la fase a NO-CTE para permitir este capítulo o cancelar la operación?"
+        )
+        btn_convert = msg.addButton("Convertir fase a NO-CTE", QMessageBox.ButtonRole.AcceptRole)
+        btn_reject = msg.addButton("Bloquear / Cancelar", QMessageBox.ButtonRole.RejectRole)
+        msg.setDefaultButton(btn_reject)
+        msg.exec()
+
+        if msg.clickedButton() == btn_convert:
+            self._converted_phases.add(self._current_key)
+            if callable(self.convert_to_non_cte_callback):
+                self.convert_to_non_cte_callback(self._current_key)
+            return True
+
+        return False
+
+    def _on_add_chapter(self) -> None:
+        raw = " ".join(self.txt_new_chapter.text().strip().split())
         if not raw:
             return
         key = sanitize_section_key(raw)
         if not key or key == self.config.ATTACHMENTS_SECTION:
             QMessageBox.warning(self, "Aviso", "Nombre de capítulo no válido o reservado.")
             return
+
         chapters = self._working_chapters.setdefault(self._current_key, [])
-        if key in chapters:
+        if any(sanitize_section_key(c) == key for c in chapters):
             QMessageBox.information(self, "Aviso", "Ese capítulo ya está asignado a esta fase.")
             return
+
+        if not self._is_chapter_allowed_under_policy(key, raw):
+            return
+
         chapters.append(key)
         self._working_labels[key] = raw.upper()
         self.txt_new_chapter.clear()
         self._reload_chapter_list()
         self.list_chapters.setCurrentRow(len(chapters) - 1)
 
-    def _move_chapter(self, delta: int):
+    def _on_rename_chapter(self) -> None:
+        row = self.list_chapters.currentRow()
+        chapters = self._working_chapters.get(self._current_key, [])
+        if not (0 <= row < len(chapters)):
+            return
+
+        old_key = sanitize_section_key(chapters[row])
+        old_label = (
+            self._working_labels.get(old_key)
+            or self.config.DEFAULT_SECTION_LABELS.get(old_key)
+            or old_key.replace("_", " ").upper()
+        )
+
+        new_label, ok = QInputDialog.getText(
+            self,
+            "Renombrar capítulo",
+            "Nuevo nombre del capítulo:",
+            text=old_label,
+        )
+        if not ok:
+            return
+
+        clean_label = " ".join(new_label.strip().split())
+        if not clean_label:
+            return
+
+        target_key = sanitize_section_key(clean_label)
+        if not target_key or target_key == self.config.ATTACHMENTS_SECTION:
+            QMessageBox.warning(self, "Aviso", "Nombre de capítulo no válido o reservado.")
+            return
+
+        if any(idx != row and sanitize_section_key(c) == target_key for idx, c in enumerate(chapters)):
+            QMessageBox.information(self, "Aviso", "Ya existe un capítulo con ese nombre en esta fase.")
+            return
+
+        if not self._is_chapter_allowed_under_policy(target_key, clean_label):
+            return
+
+        chapters[row] = target_key
+        self._working_labels[target_key] = clean_label.upper()
+        self._reload_chapter_list()
+        self.list_chapters.setCurrentRow(row)
+
+    def _move_chapter(self, delta: int) -> None:
         row = self.list_chapters.currentRow()
         chapters = self._working_chapters.get(self._current_key, [])
         new_row = row + delta
@@ -1977,12 +2274,12 @@ class PhaseChaptersDialog(QDialog):
             self._reload_chapter_list()
             self.list_chapters.setCurrentRow(new_row)
 
-    def _on_remove_chapter(self):
+    def _on_remove_chapter(self) -> None:
         row = self.list_chapters.currentRow()
         chapters = self._working_chapters.get(self._current_key, [])
         if not (0 <= row < len(chapters)):
             return
-        ch = chapters[row]
+        ch = sanitize_section_key(chapters[row])
         base_min = set(self.config.DEFAULT_PHASE_CHAPTERS.get(self._current_key, []))
         if ch in base_min:
             QMessageBox.information(
@@ -1999,19 +2296,24 @@ class PhaseChaptersDialog(QDialog):
         if len(chapters) > 0:
             self.list_chapters.setCurrentRow(min(row, len(chapters) - 1))
 
-    def _on_reset_phase_defaults(self):
+    def _on_reset_phase_defaults(self) -> None:
         defaults = self.config.DEFAULT_PHASE_CHAPTERS.get(
             self._current_key, ["memoria", "planos"]
         )
         self._working_chapters[self._current_key] = list(defaults)
         self._reload_chapter_list()
 
-    def get_result(self) -> Tuple[Dict[str, List[str]], Dict[str, str]]:
+    def get_result(self) -> Tuple[Dict[str, List[str]], Dict[str, str], set[str]]:
         cleaned: Dict[str, List[str]] = {}
         for pk, ch_list in self._working_chapters.items():
-            valid = [c for c in ch_list if c and c != self.config.ATTACHMENTS_SECTION]
-            cleaned[pk] = valid if valid else ["memoria", "planos"]
-        return cleaned, dict(self._working_labels)
+            clean_pk = sanitize_section_key(pk)
+            valid: List[str] = []
+            for c in ch_list:
+                ck = sanitize_section_key(c)
+                if ck and ck != self.config.ATTACHMENTS_SECTION and ck not in valid:
+                    valid.append(ck)
+            cleaned[clean_pk] = valid if valid else ["memoria", "planos"]
+        return cleaned, dict(self._working_labels), set(self._converted_phases)
 
 
 class PhaseTabBar(QTabBar):
@@ -2518,7 +2820,7 @@ class PreviewDialog(QDialog):
 
 
 # ==============================================================================
-# 5. VENTANA PRINCIPAL DASHBOARD (APCMainWindow)
+# 5. VENTANA PRINCIPAL DASHBOARD (CROARMainWindow)
 # ==============================================================================
 
 class QIconProvider:
@@ -2559,6 +2861,7 @@ class QIconProvider:
         Devuelve el icono de la ventana principal.
         """
         return cls._svg_to_icon(cls.MAIN_WINDOW_ICON)
+
 
 DARK_DASHBOARD_QSS = """
 QMainWindow, QDialog {
@@ -2827,11 +3130,12 @@ QStatusBar {
 """
 
 
-class APCMainWindow(QMainWindow):
+class CROARMainWindow(QMainWindow):
     PREDEFINED_PHASE_KEYS = {
+        "estudios_previos": "Estudios previos",
         "anteproyecto": "Anteproyecto",
-        "proyecto_basico": "Proyecto Básico",
-        "proyecto_ejecucion": "Proyecto de Ejecución",
+        "proyecto_basico": "Proyecto básico",
+        "proyecto_ejecucion": "Proyecto de ejecución",
     }
 
     def __init__(self, log_path: Path):
@@ -2852,7 +3156,9 @@ class APCMainWindow(QMainWindow):
         LOGGER.info("Ventana principal inicializada correctamente.")
 
     def _ensure_config_extensions(self) -> None:
-        """Garantiza atributos de organización visual y trazabilidad de compilación en ProjectConfig."""
+        """Garantiza atributos de organización visual, comportamiento CTE y trazabilidad."""
+        if not hasattr(self.config, "allow_non_cte_chapters"):
+            self.config.allow_non_cte_chapters = True
         if not hasattr(self.config, "copy_structure_on_new_phase"):
             self.config.copy_structure_on_new_phase = False
         if not hasattr(self.config, "compilation_count"):
@@ -2920,9 +3226,9 @@ class APCMainWindow(QMainWindow):
         left_layout.setSpacing(8)
 
         left_header = QHBoxLayout()
-        lbl_sec = QLabel("ESTRUCTURA DOCUMENTAL (CTE)")
-        lbl_sec.setStyleSheet("font-weight: 700; color: #94a3b8; font-size: 12px;")
-        left_header.addWidget(lbl_sec)
+        self.lbl_structure_header = QLabel("ESTRUCTURA DOCUMENTAL (CTE)")
+        self.lbl_structure_header.setStyleSheet("font-weight: 700; color: #94a3b8; font-size: 12px;")
+        left_header.addWidget(self.lbl_structure_header)
         left_header.addStretch()
         left_layout.addLayout(left_header)
 
@@ -3090,14 +3396,26 @@ class APCMainWindow(QMainWindow):
     def _show_add_phase_menu(self, global_pos: QPoint):
         self._keep_plus_tab_last()
         menu = QMenu(self)
+
+        act_ep = menu.addAction("Estudios previos")
+        act_ep.triggered.connect(
+            lambda: self._create_phase_and_select("estudios_previos", "Estudios previos", is_custom=False)
+        )
+
         act_ante = menu.addAction("Anteproyecto")
-        act_ante.triggered.connect(lambda: self._create_phase_and_select("anteproyecto", "Anteproyecto", is_custom=False))
+        act_ante.triggered.connect(
+            lambda: self._create_phase_and_select("anteproyecto", "Anteproyecto", is_custom=False)
+        )
 
-        act_basico = menu.addAction("Proyecto Básico")
-        act_basico.triggered.connect(lambda: self._create_phase_and_select("proyecto_basico", "Proyecto Básico", is_custom=False))
+        act_basico = menu.addAction("Proyecto básico")
+        act_basico.triggered.connect(
+            lambda: self._create_phase_and_select("proyecto_basico", "Proyecto básico", is_custom=False)
+        )
 
-        act_ejec = menu.addAction("Proyecto de Ejecución")
-        act_ejec.triggered.connect(lambda: self._create_phase_and_select("proyecto_ejecucion", "Proyecto de Ejecución", is_custom=False))
+        act_ejec = menu.addAction("Proyecto de ejecución")
+        act_ejec.triggered.connect(
+            lambda: self._create_phase_and_select("proyecto_ejecucion", "Proyecto de ejecución", is_custom=False)
+        )
 
         menu.addSeparator()
         act_custom = menu.addAction("Otra fase...")
@@ -3130,21 +3448,20 @@ class APCMainWindow(QMainWindow):
         source_phase = self.config.get_active_phase()
         created = self.config.create_phase(phase_key, phase_title)
         if created:
-            if not hasattr(created, "is_custom"):
-                created.is_custom = is_custom
-            else:
-                created.is_custom = is_custom
-            if not hasattr(created, "compilation_count"):
-                created.compilation_count = 0
-            if not hasattr(created, "last_compilation_date"):
-                created.last_compilation_date = ""
+            created.is_custom = is_custom
+            created.compilation_count = 0
+            created.last_compilation_date = ""
 
             if bool(getattr(self.config, "copy_structure_on_new_phase", False)) and source_phase is not created:
                 self._copy_phase_structure_and_docs(source_phase, created)
+                self.config.enforce_non_cte_policy_on_phase(
+                    created,
+                    allow_conversion_callback=self._prompt_convert_phase_to_non_cte,
+                )
 
             self._sync_phase_order_from_tab_bar()
             secs = self.config.get_sections(created)
-            self.current_section = secs[0] if secs else "memoria"
+            self._set_current_section(secs[0] if secs else "memoria", created)
             self._refresh_all()
             self.status_bar.showMessage(f"Fase '{created.phase_title}' creada.")
 
@@ -3329,6 +3646,10 @@ class APCMainWindow(QMainWindow):
             self.config.phase_chapters[candidate_key] = list(self.config.get_phase_minimum_chapters(new_key))
 
         self.config.apply_structure_migration(plan, phase)
+        self.config.enforce_non_cte_policy_on_phase(
+            phase,
+            allow_conversion_callback=self._prompt_convert_phase_to_non_cte,
+        )
         self.config.active_phase_key = candidate_key
         self.config.phase_tab_order = [
             candidate_key if k == old_key else k for k in self.config.phase_tab_order
@@ -3373,26 +3694,34 @@ class APCMainWindow(QMainWindow):
 
         act_covers = QAction("Portadas por capítulo CTE", menu)
         act_covers.setCheckable(True)
-        # act_covers.setChecked(self.config.add_section_covers)
         act_covers.setChecked(False)
+        act_covers.setEnabled(False)
         act_covers.toggled.connect(self._on_toggle_section_covers)
         menu.addAction(act_covers)
 
         act_numbers = QAction("Numeración de páginas", menu)
         act_numbers.setCheckable(True)
-        # act_numbers.setChecked(self.config.add_page_numbers)
         act_numbers.setChecked(False)
+        act_numbers.setEnabled(False)
         act_numbers.toggled.connect(self._on_toggle_page_numbers)
         menu.addAction(act_numbers)
 
         # Separador bajo "Numeración de páginas"
         menu.addSeparator()
 
-        act_bring_struct = QAction("Al crear nueva fase, traer estructura de archivos", menu)
+        beh_menu = menu.addMenu("Comportamiento")
+
+        act_allow_non_cte = QAction("Permitir capítulos no-CTE", beh_menu)
+        act_allow_non_cte.setCheckable(True)
+        act_allow_non_cte.setChecked(bool(getattr(self.config, "allow_non_cte_chapters", True)))
+        act_allow_non_cte.toggled.connect(self._on_toggle_allow_non_cte_chapters)
+        beh_menu.addAction(act_allow_non_cte)
+
+        act_bring_struct = QAction("Al crear nueva fase, traer estructura de archivos", beh_menu)
         act_bring_struct.setCheckable(True)
         act_bring_struct.setChecked(bool(getattr(self.config, "copy_structure_on_new_phase", False)))
         act_bring_struct.toggled.connect(self._on_toggle_copy_structure_on_new_phase)
-        menu.addAction(act_bring_struct)
+        beh_menu.addAction(act_bring_struct)
 
         menu.addSeparator()
 
@@ -3430,13 +3759,29 @@ class APCMainWindow(QMainWindow):
         )
 
     def _action_configure_phase_chapters(self):
-        dlg = PhaseChaptersDialog(self.config, self.config.active_phase_key, self)
+        def _on_convert_phase_from_dialog(phase_key: str) -> bool:
+            target_p = self.config.get_phase_by_key(phase_key)
+            if target_p is not None:
+                target_p.is_custom = True
+            self._refresh_structure_header()
+            return True
+
+        dlg = PhaseChaptersDialog(
+            config=self.config,
+            current_phase_key=self.config.active_phase_key,
+            convert_to_non_cte_callback=_on_convert_phase_from_dialog,
+            parent=self,
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
-        new_phase_chapters, new_labels = dlg.get_result()
+        new_phase_chapters, new_labels, converted_phases = dlg.get_result()
         self.config.phase_chapters = new_phase_chapters
         self.config.section_labels = new_labels
+        for pk in converted_phases:
+            p_obj = self.config.get_phase_by_key(pk)
+            if p_obj is not None:
+                p_obj.is_custom = True
 
         active_phase = self.config.get_active_phase()
         target_for_active = list(self.config.get_phase_minimum_chapters(active_phase.phase_key))
@@ -3461,6 +3806,10 @@ class APCMainWindow(QMainWindow):
                 return
 
         self.config.apply_structure_migration(plan, active_phase)
+        self.config.enforce_non_cte_policy_on_phase(
+            active_phase,
+            allow_conversion_callback=self._prompt_convert_phase_to_non_cte,
+        )
         if self.current_section not in self.config.documentos:
             self.current_section = plan.first_target_section
         self._refresh_all()
@@ -3515,6 +3864,7 @@ class APCMainWindow(QMainWindow):
 
     def _create_toolbar(self):
         tb = QToolBar("Barra Principal")
+        tb.setObjectName("MainToolBar")
         tb.setMovable(False)
         tb.visibilityChanged.connect(self._on_toolbar_visibility_changed)
         self.main_toolbar = tb
@@ -3583,6 +3933,7 @@ class APCMainWindow(QMainWindow):
         self._apply_ordered_phases_from_config()
         self.phase_tab_bar.rebuild_tabs(self.config.phases, self.config.active_phase_key)
         self._keep_plus_tab_last()
+        self._refresh_structure_header()
         self._refresh_tree()
         self._refresh_stack()
         self._refresh_kpis()
@@ -3655,6 +4006,7 @@ class APCMainWindow(QMainWindow):
         self._add_section_tree_row(self.config.ATTACHMENTS_SECTION, is_attachments=True)
 
         self.tree_sections.blockSignals(False)
+        self._refresh_structure_header()
 
     def _refresh_stack(self):
         selected_row = self.list_stack.currentRow()
@@ -3731,7 +4083,7 @@ class APCMainWindow(QMainWindow):
 
         if added_count > 0:
             LOGGER.info("Añadidos %d archivo(s) por Drag&Drop a '%s'.", added_count, section)
-            self.current_section = section
+            self._set_current_section(section)
             self._refresh_all()
             self.status_bar.showMessage(
                 f"Añadido(s) {added_count} archivo(s) a '{self.config.get_section_label(section)}'."
@@ -4079,6 +4431,22 @@ class APCMainWindow(QMainWindow):
             "Estructura de capítulos por defecto de la fase restaurada ('Adjuntos' al final)."
         )
 
+    def _validate_chapter_change_for_active_phase(self, key: str, raw_label: str) -> bool:
+        """
+        Valida si un capítulo nuevo o renombrado cumple la política CTE / NO-CTE de la fase activa.
+        Si `allow_non_cte_chapters` está desactivado y el capítulo no es CTE, pregunta al usuario
+        si desea convertir la fase a NO-CTE o cancelar la operación.
+        """
+        if bool(getattr(self.config, "allow_non_cte_chapters", True)):
+            return True
+
+        active_phase = self.config.get_active_phase()
+        predef = self.config.get_predefined_chapters_for_phase(active_phase.phase_key) or []
+        if predef and sanitize_section_key(key) in {sanitize_section_key(c) for c in predef}:
+            return True
+
+        return self._prompt_convert_phase_to_non_cte(active_phase, [sanitize_section_key(key)])
+
     def _action_add_section(self):
         name, ok = QInputDialog.getText(
             self, "Nuevo Capítulo", "Nombre de la nueva sección (ej. anexos_calculo):"
@@ -4088,8 +4456,11 @@ class APCMainWindow(QMainWindow):
             if key == self.config.ATTACHMENTS_SECTION:
                 QMessageBox.warning(self, "Aviso", "El nombre 'adjuntos' está reservado al final del proyecto.")
                 return
+            if not self._validate_chapter_change_for_active_phase(key, name):
+                self.status_bar.showMessage("Creación de capítulo NO-CTE cancelada.")
+                return
             if self.config.add_section(name):
-                self.current_section = key
+                self._set_current_section(key)
                 self._refresh_all()
             else:
                 QMessageBox.warning(self, "Aviso", "La sección ya existe o el nombre no es válido.")
@@ -4097,14 +4468,18 @@ class APCMainWindow(QMainWindow):
     def _action_rename_section(self, old_sec: str):
         if old_sec == self.config.ATTACHMENTS_SECTION:
             return
+        current_label = self.config.get_section_label(old_sec)
         name, ok = QInputDialog.getText(
-            self, "Renombrar Capítulo", f"Nuevo nombre para '{old_sec}':", text=old_sec
+            self, "Renombrar Capítulo", f"Nuevo nombre para '{current_label}':", text=current_label
         )
         if ok and name.strip():
             new_key = sanitize_section_key(name)
+            if not self._validate_chapter_change_for_active_phase(new_key, name):
+                self.status_bar.showMessage("Renombrado de capítulo NO-CTE cancelado.")
+                return
             if self.config.rename_section(old_sec, name):
                 if self.current_section == old_sec:
-                    self.current_section = new_key
+                    self._set_current_section(new_key)
                 self._refresh_all()
             else:
                 QMessageBox.warning(self, "Aviso", "No se pudo renombrar la sección.")
@@ -4150,7 +4525,7 @@ class APCMainWindow(QMainWindow):
             for f in files:
                 self.config.add_document(sec, f)
             LOGGER.info("Añadidos %d archivo(s) vía diálogo a '%s'.", len(files), sec)
-            self.current_section = sec
+            self._set_current_section(sec)
             self._refresh_all()
             self.status_bar.showMessage(
                 f"{len(files)} archivo(s) añadidos a '{self.config.get_section_label(sec)}'."
@@ -4266,7 +4641,7 @@ class APCMainWindow(QMainWindow):
             self.config.reset_to_default()
             self._ensure_config_extensions()
             secs = self.config.get_sections()
-            self.current_section = secs[0] if secs else "memoria"
+            self._set_current_section(secs[0] if secs else "memoria")
             self._refresh_all()
             self.status_bar.showMessage("Nuevo proyecto iniciado.")
 
@@ -4290,13 +4665,15 @@ class APCMainWindow(QMainWindow):
 
             self._sync_phase_order_from_tab_bar()
             active_phase = self.config.get_active_phase()
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S") if "datetime" in globals() else ""
+            from datetime import datetime
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
             data["fase_activa"] = self.config.active_phase_key
             data["organizacion_visual"] = {
                 "orden_pestanas_fases": [p.phase_key for p in self.config.phases],
                 "capitulo_activo": self.current_section,
                 "orden_capitulos_fase_activa": self.config.get_main_sections(active_phase),
+                "permitir_capitulos_no_cte": bool(getattr(self.config, "allow_non_cte_chapters", True)),
                 "traer_estructura_al_crear_fase": bool(getattr(self.config, "copy_structure_on_new_phase", False)),
             }
             data["historial_compilacion"] = {
@@ -4333,6 +4710,8 @@ class APCMainWindow(QMainWindow):
 
             vis = data.get("organizacion_visual")
             if isinstance(vis, dict):
+                if "permitir_capitulos_no_cte" in vis:
+                    self.config.allow_non_cte_chapters = bool(vis["permitir_capitulos_no_cte"])
                 self.config.copy_structure_on_new_phase = bool(
                     vis.get("traer_estructura_al_crear_fase", False)
                 )
@@ -4342,8 +4721,10 @@ class APCMainWindow(QMainWindow):
                     self._apply_ordered_phases_from_config()
 
                 active_cap = vis.get("capitulo_activo")
-                if isinstance(active_cap, str) and active_cap in self.config.documentos:
-                    self.current_section = active_cap
+                if isinstance(active_cap, str):
+                    clean_cap = sanitize_section_key(active_cap)
+                    if clean_cap in self.config.documentos:
+                        self._set_current_section(clean_cap)
 
             hist = data.get("historial_compilacion")
             if isinstance(hist, dict):
@@ -4422,13 +4803,22 @@ class APCMainWindow(QMainWindow):
                     )
                     return
 
-            self.config.apply_loaded_json_bundle(bundle, plan)
+            self.config.apply_loaded_json_bundle(
+                bundle,
+                plan,
+                non_cte_conversion_callback=self._prompt_convert_phase_to_non_cte,
+            )
             self._restore_visual_and_compile_state_from_json(Path(path))
-            secs = self.config.get_sections()
-            if self.current_section not in secs and secs:
-                # self.current_section = secs[0]
-                preferred_cap = getattr(self.config, "active_chapter_key", None)
-                self._set_current_section(preferred_cap)
+
+            # Garantizar que tras restaurar también se cumpla la política CTE / NO-CTE sin perder archivos
+            for phase in self.config.phases:
+                self.config.enforce_non_cte_policy_on_phase(
+                    phase,
+                    allow_conversion_callback=self._prompt_convert_phase_to_non_cte,
+                )
+
+            preferred_cap = getattr(self.config, "active_chapter_key", None)
+            self._set_current_section(preferred_cap)
             self._refresh_all()
             self.status_bar.showMessage(f"Configuración cargada: {path}")
         except Exception as e:
@@ -4542,6 +4932,40 @@ class APCMainWindow(QMainWindow):
                 f"No se pudo completar la unión de documentos:\n\n{info}\n\nDetalle en: {self.log_path}"
             )
 
+    def _prompt_convert_phase_to_non_cte(self, phase: PhaseCompilation, non_cte_secs: List[str]) -> bool:
+        names = ", ".join(self.config.get_section_label(s) for s in non_cte_secs)
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Icon.Question)
+        msg.setWindowTitle("Capítulos NO-CTE detectados")
+        msg.setText(
+            f"La fase '{phase.phase_title}' contiene o recibe capítulos fuera de la estructura CTE "
+            f"({names}) y la opción 'Permitir capítulos no-CTE' está desactivada.\n\n"
+            "¿Desea convertir esta fase a NO-CTE para conservar esos capítulos?"
+        )
+        btn_convert = msg.addButton("Convertir a NO-CTE", QMessageBox.ButtonRole.AcceptRole)
+        btn_filter = msg.addButton("Bloquear y enviar archivos a Adjuntos", QMessageBox.ButtonRole.RejectRole)
+        msg.setDefaultButton(btn_filter)
+        msg.exec()
+        return msg.clickedButton() == btn_convert
+
+    def _on_toggle_allow_non_cte_chapters(self, checked: bool) -> None:
+        self.config.allow_non_cte_chapters = bool(checked)
+        if not checked:
+            active_phase = self.config.get_active_phase()
+            self.config.enforce_non_cte_policy_on_phase(
+                active_phase,
+                allow_conversion_callback=self._prompt_convert_phase_to_non_cte,
+            )
+            self._set_current_section(self.current_section, active_phase)
+            self._refresh_all()
+        estado = "activada" if checked else "desactivada"
+        self.status_bar.showMessage(f"Opción 'Permitir capítulos no-CTE' {estado}.")
+
+    def _refresh_structure_header(self) -> None:
+        if hasattr(self, "lbl_structure_header"):
+            mode = "CTE" if self.config.is_phase_structure_cte() else "NO-CTE"
+            self.lbl_structure_header.setText(f"ESTRUCTURA DOCUMENTAL ({mode})")
+
 
 # ==============================================================================
 # 6. PUNTO DE ENTRADA SEGURO (CON MANEJO GLOBAL DE EXCEPCIONES)
@@ -4580,7 +5004,7 @@ def main():
         app.setApplicationName("CROAR - Compilador de pROyectos de ARquitectura")
         app.setStyleSheet(DARK_DASHBOARD_QSS)
 
-        window = APCMainWindow(log_path=LOG_PATH)
+        window = CROARMainWindow(log_path=LOG_PATH)
         window.show()
 
         if len(sys.argv) > 1 and sys.argv[1].lower().endswith(".json"):
