@@ -611,11 +611,22 @@ class ProjectConfig:
         base = self.DEFAULT_PHASE_CHAPTERS.get(clean_key)
         return list(base) if base is not None else None
 
+    def _has_default_chapter_order(self, phase: PhaseCompilation) -> bool:
+        """Comprueba si los capítulos principales de la fase mantienen el orden por defecto."""
+        predef = self.get_predefined_chapters_for_phase(phase.phase_key)
+        if not predef:
+            return False
+        current_main = [
+            sanitize_section_key(k)
+            for k in phase.documentos.keys()
+            if sanitize_section_key(k) != self.ATTACHMENTS_SECTION
+        ]
+        return current_main == [sanitize_section_key(k) for k in predef]
+
     def is_phase_structure_cte(self, phase: Optional[PhaseCompilation] = None) -> bool:
         """
-        True si el conjunto de capítulos principales de la fase coincide exactamente
-        con los preconfigurados para esa fase (independientemente del orden).
-        False en fases personalizadas o si se añaden/quitan/renombran capítulos.
+        True solo si la fase no está marcada como personalizada/NO-CTE, su conjunto de capítulos
+        coincide con los preconfigurados para esa fase y conserva su orden por defecto.
         """
         target = phase if phase is not None else self.get_active_phase()
         if getattr(target, "is_custom", False):
@@ -623,12 +634,13 @@ class ProjectConfig:
         predef = self.get_predefined_chapters_for_phase(target.phase_key)
         if not predef:
             return False
-        current_main = {
+        current_main = [
             sanitize_section_key(k)
             for k in target.documentos.keys()
             if sanitize_section_key(k) != self.ATTACHMENTS_SECTION
-        }
-        return current_main == {sanitize_section_key(k) for k in predef}
+        ]
+        expected_main = [sanitize_section_key(k) for k in predef]
+        return set(current_main) == set(expected_main) and current_main == expected_main
 
     def _merge_duplicate_sections_in_docs(
         self,
@@ -680,6 +692,38 @@ class ProjectConfig:
         if tag not in current_desc:
             doc_item.description = f"{tag} {current_desc}".strip()
         att_list.append(doc_item)
+
+    def _sync_phase_chapters_and_mark_non_cte(self, phase: Optional[PhaseCompilation] = None) -> None:
+        """Sincroniza `phase_chapters` con los capítulos actuales y pasa la fase a NO-CTE."""
+        target = phase if phase is not None else self.get_active_phase()
+        main_secs = self.get_main_sections(target)
+        if main_secs:
+            self.phase_chapters[sanitize_section_key(target.phase_key)] = list(main_secs)
+        target.is_custom = True
+
+    def _sync_phase_custom_flag_from_structure(
+        self, phase: PhaseCompilation
+    ) -> None:
+        """
+        Marca `phase.is_custom = True` si la fase ya era personalizada o si sus capítulos
+        principales (en cantidad, nombres u orden) difieren de los CTE por defecto.
+        """
+        if getattr(phase, "is_custom", False):
+            phase.is_custom = True
+            return
+
+        predef = self.get_predefined_chapters_for_phase(phase.phase_key)
+        if not predef:
+            phase.is_custom = True
+            return
+
+        current_main = [
+            sanitize_section_key(k)
+            for k in phase.documentos.keys()
+            if sanitize_section_key(k) != self.ATTACHMENTS_SECTION
+        ]
+        expected_main = [sanitize_section_key(c) for c in predef]
+        phase.is_custom = current_main != expected_main
 
     def enforce_non_cte_policy_on_phase(
         self,
@@ -923,20 +967,23 @@ class ProjectConfig:
 
     def add_section(self, section_name: str, phase: Optional[PhaseCompilation] = None) -> bool:
         key = sanitize_section_key(section_name)
-        docs = phase.documentos if phase is not None else self.documentos
+        target_phase = phase if phase is not None else self.get_active_phase()
+        docs = target_phase.documentos
         if not key or key in docs or key == self.ATTACHMENTS_SECTION:
             return False
         self.register_section_label(key, section_name)
         adj_items = docs.pop(self.ATTACHMENTS_SECTION, [])
         docs[key] = []
         docs[self.ATTACHMENTS_SECTION] = adj_items
+        self._sync_phase_chapters_and_mark_non_cte(target_phase)
         return True
 
     def rename_section(self, old_name: str, new_name: str, phase: Optional[PhaseCompilation] = None) -> bool:
         if old_name == self.ATTACHMENTS_SECTION:
             return False
         new_key = sanitize_section_key(new_name)
-        docs = phase.documentos if phase is not None else self.documentos
+        target_phase = phase if phase is not None else self.get_active_phase()
+        docs = target_phase.documentos
         if (
             old_name not in docs
             or not new_key
@@ -948,11 +995,9 @@ class ProjectConfig:
         new_dict: Dict[str, List[DocumentItem]] = {}
         for k, v in docs.items():
             new_dict[new_key if k == old_name else k] = v
-        if phase is not None:
-            phase.documentos = new_dict
-        else:
-            self.get_active_phase().documentos = new_dict
-        self._normalize_order(phase)
+        target_phase.documentos = new_dict
+        self._normalize_order(target_phase)
+        self._sync_phase_chapters_and_mark_non_cte(target_phase)
         return True
 
     def is_protected_section(self, section_name: str, phase_key: Optional[str] = None) -> bool:
@@ -974,10 +1019,12 @@ class ProjectConfig:
             return True
         return False
 
-    def move_section(self, section_name: str, delta: int) -> bool:
-        if section_name == self.ATTACHMENTS_SECTION or section_name not in self.documentos:
+    def move_section(self, section_name: str, delta: int, phase: Optional[PhaseCompilation] = None) -> bool:
+        target_phase = phase if phase is not None else self.get_active_phase()
+        docs = target_phase.documentos
+        if section_name == self.ATTACHMENTS_SECTION or section_name not in docs:
             return False
-        main = self.get_main_sections()
+        main = self.get_main_sections(target_phase)
         if section_name not in main:
             return False
         idx = main.index(section_name)
@@ -986,13 +1033,21 @@ class ProjectConfig:
             return False
         main.pop(idx)
         main.insert(new_idx, section_name)
-        self._rebuild_with_main_order(main)
+        self._rebuild_with_main_order(main, target_phase)
+        self._sync_phase_chapters_and_mark_non_cte(target_phase)
         return True
 
-    def move_section_to_index(self, section_name: str, target_main_idx: int) -> bool:
-        if section_name == self.ATTACHMENTS_SECTION or section_name not in self.documentos:
+    def move_section_to_index(
+        self,
+        section_name: str,
+        target_main_idx: int,
+        phase: Optional[PhaseCompilation] = None,
+    ) -> bool:
+        target_phase = phase if phase is not None else self.get_active_phase()
+        docs = target_phase.documentos
+        if section_name == self.ATTACHMENTS_SECTION or section_name not in docs:
             return False
-        main = self.get_main_sections()
+        main = self.get_main_sections(target_phase)
         if section_name not in main:
             return False
         old_idx = main.index(section_name)
@@ -1000,7 +1055,8 @@ class ProjectConfig:
             return False
         main.pop(old_idx)
         main.insert(target_main_idx, section_name)
-        self._rebuild_with_main_order(main)
+        self._rebuild_with_main_order(main, target_phase)
+        self._sync_phase_chapters_and_mark_non_cte(target_phase)
         return True
 
     def compute_natural_target_sections(self, phase_key: Optional[str] = None) -> List[str]:
@@ -1121,18 +1177,22 @@ class ProjectConfig:
         target_phase.documentos = new_docs
         self._normalize_order(target_phase)
 
-    def _rebuild_with_main_order(self, main_order: List[str]) -> None:
-        phase = self.get_active_phase()
-        adj_items = phase.documentos.get(self.ATTACHMENTS_SECTION, [])
+    def _rebuild_with_main_order(
+        self,
+        main_order: List[str],
+        phase: Optional[PhaseCompilation] = None,
+    ) -> None:
+        target_phase = phase if phase is not None else self.get_active_phase()
+        adj_items = target_phase.documentos.get(self.ATTACHMENTS_SECTION, [])
         new_dict: Dict[str, List[DocumentItem]] = {}
         for sec in main_order:
-            if sec in phase.documentos:
-                new_dict[sec] = phase.documentos[sec]
-        for sec, items in phase.documentos.items():
+            if sec in target_phase.documentos:
+                new_dict[sec] = target_phase.documentos[sec]
+        for sec, items in target_phase.documentos.items():
             if sec not in new_dict and sec != self.ATTACHMENTS_SECTION:
                 new_dict[sec] = items
         new_dict[self.ATTACHMENTS_SECTION] = adj_items
-        phase.documentos = new_dict
+        target_phase.documentos = new_dict
 
     def _get_phases_in_visual_order(self) -> List[PhaseCompilation]:
         order = getattr(self, "phase_tab_order", None)
@@ -1421,9 +1481,22 @@ class ProjectConfig:
                     add_page_numbers=opts.get("numeracion_paginas", False),
                     pdf_metadata=PdfMetadataConfig.from_dict(opts.get("metadatos")),
                 )
-                phase_obj.is_custom = bool(
-                    p_data.get("es_personalizada", p_key not in self.DEFAULT_PHASE_TITLES)
+
+                predef_for_phase = self.get_predefined_chapters_for_phase(p_key)
+                loaded_main = [
+                    sanitize_section_key(k)
+                    for k in phase_obj.documentos.keys()
+                    if sanitize_section_key(k) != self.ATTACHMENTS_SECTION
+                ]
+                matches_default_cte = (
+                    bool(predef_for_phase)
+                    and loaded_main == [sanitize_section_key(c) for c in predef_for_phase]
                 )
+                if "es_personalizada" in p_data:
+                    phase_obj.is_custom = bool(p_data["es_personalizada"]) or (not matches_default_cte)
+                else:
+                    phase_obj.is_custom = not matches_default_cte
+
                 phase_obj.compilation_count = int(p_hist.get("num_compilaciones", 0) or 0)
                 phase_obj.last_compilation_date = str(p_hist.get("ultima_compilacion", "") or "")
 
@@ -1451,7 +1524,19 @@ class ProjectConfig:
                 add_page_numbers=opts.get("numeracion_paginas", False),
                 pdf_metadata=PdfMetadataConfig.from_dict(opts.get("metadatos")),
             )
-            phase_obj.is_custom = active_key not in self.DEFAULT_PHASE_TITLES
+
+            predef_for_phase = self.get_predefined_chapters_for_phase(active_key)
+            loaded_main = [
+                sanitize_section_key(k)
+                for k in phase_obj.documentos.keys()
+                if sanitize_section_key(k) != self.ATTACHMENTS_SECTION
+            ]
+            matches_default_cte = (
+                bool(predef_for_phase)
+                and loaded_main == [sanitize_section_key(c) for c in predef_for_phase]
+            )
+            phase_obj.is_custom = not matches_default_cte
+
             phase_obj.compilation_count = project_comp_count
             phase_obj.last_compilation_date = project_last_comp
             self._normalize_order(phase_obj)
@@ -1498,75 +1583,129 @@ class ProjectConfig:
     def apply_loaded_json_bundle(
         self,
         bundle: LoadedJsonBundle,
-        plan: StructureMigrationPlan,
+        plan: Optional[StructureMigrationPlan] = None,
         non_cte_conversion_callback=None,
+        merge_mode: bool = False,
     ) -> None:
         """
-        Aplica la configuración JSON, restaura organización visual e historial de
-        compilación, fusiona duplicados, aplica la política CTE / NO-CTE y rescata
-        a `adjuntos` cualquier archivo que no encaje en la estructura resultante.
+        Aplica el bundle JSON cargado en el proyecto activo (reemplazo o fusión),
+        respetando la política CTE / NO-CTE, fusionando capítulos duplicados y
+        rescatando a 'adjuntos' cualquier documento que no encaje en la estructura.
         """
+        self._init_behavior_flags()
         prev_docs = copy.deepcopy(self.get_active_phase().documentos)
-        self.project_name = bundle.project_name
-        self.section_labels = dict(bundle.section_labels)
-        self.phase_chapters = {k: list(v) for k, v in bundle.phase_chapters_map.items()}
-        self.phases = copy.deepcopy(bundle.phases)
-        self.active_phase_key = bundle.active_phase_key
 
-        self.allow_non_cte_chapters = bool(
-            getattr(bundle, "allow_non_cte_chapters", True)
-        )
-        self.copy_structure_on_new_phase = bool(
-            getattr(bundle, "copy_structure_on_new_phase", False)
-        )
-        raw_tab_order = getattr(bundle, "phase_tab_order", None)
-        if isinstance(raw_tab_order, list) and raw_tab_order:
-            self.phase_tab_order = [
-                sanitize_section_key(str(k)) for k in raw_tab_order if k
-            ]
+        if not merge_mode:
+            self.config_file_path = bundle.config_file_path
+            self.project_name = bundle.project_name
+            self.section_labels = dict(bundle.section_labels)
+            self.phase_chapters = {
+                k: list(v) for k, v in bundle.phase_chapters_map.items()
+            }
+            self.phases = [copy.deepcopy(p) for p in bundle.phases]
+            self.active_phase_key = bundle.active_phase_key
+            self.allow_non_cte_chapters = bool(
+                getattr(bundle, "allow_non_cte_chapters", True)
+            )
+            self.copy_structure_on_new_phase = bool(
+                getattr(bundle, "copy_structure_on_new_phase", False)
+            )
+            self.phase_tab_order = list(
+                getattr(
+                    bundle,
+                    "phase_tab_order",
+                    [p.phase_key for p in self.phases],
+                )
+            )
+            self.active_chapter_key = getattr(bundle, "active_chapter_key", None)
+            self.compilation_count = int(
+                getattr(bundle, "compilation_count", 0) or 0
+            )
+            self.last_compilation_date = str(
+                getattr(bundle, "last_compilation_date", "") or ""
+            )
         else:
-            self.phase_tab_order = [p.phase_key for p in self.phases]
+            for k, v in bundle.section_labels.items():
+                if k not in self.section_labels:
+                    self.section_labels[k] = v
+            for pk, ch_list in bundle.phase_chapters_map.items():
+                if pk not in self.phase_chapters:
+                    self.phase_chapters[pk] = list(ch_list)
 
-        self.active_chapter_key = getattr(bundle, "active_chapter_key", None)
-        self.compilation_count = int(getattr(bundle, "compilation_count", 0) or 0)
-        self.last_compilation_date = str(getattr(bundle, "last_compilation_date", "") or "")
+            existing_map = {p.phase_key: p for p in self.phases}
+            for incoming_p in bundle.phases:
+                if incoming_p.phase_key not in existing_map:
+                    new_p = copy.deepcopy(incoming_p)
+                    self._normalize_order(new_p)
+                    self.phases.append(new_p)
+                    existing_map[new_p.phase_key] = new_p
+                    if new_p.phase_key not in self.phase_tab_order:
+                        self.phase_tab_order.append(new_p.phase_key)
+                else:
+                    target_p = existing_map[incoming_p.phase_key]
+                    for sec_key, items in incoming_p.documentos.items():
+                        clean_sec = sanitize_section_key(sec_key)
+                        if not clean_sec:
+                            continue
+                        if clean_sec not in target_p.documentos:
+                            adj = target_p.documentos.pop(self.ATTACHMENTS_SECTION, [])
+                            target_p.documentos[clean_sec] = []
+                            target_p.documentos[self.ATTACHMENTS_SECTION] = adj
+                        existing_paths = {
+                            str(Path(it.file_path).resolve())
+                            for it in target_p.documentos[clean_sec]
+                        }
+                        for it in items:
+                            resolved = str(Path(it.file_path).resolve())
+                            if resolved not in existing_paths:
+                                target_p.documentos[clean_sec].append(copy.deepcopy(it))
+                                existing_paths.add(resolved)
+                    self._normalize_order(target_p)
+
+            self.config_file_path = bundle.config_file_path
 
         bundle_phase_map = {p.phase_key: p for p in bundle.phases}
         for phase in self.phases:
             src_phase = bundle_phase_map.get(phase.phase_key)
-            phase.is_custom = bool(
-                getattr(
-                    src_phase if src_phase is not None else phase,
-                    "is_custom",
-                    phase.phase_key not in self.DEFAULT_PHASE_TITLES
+            if src_phase is not None and not merge_mode:
+                phase.is_custom = bool(
+                    getattr(
+                        src_phase,
+                        "is_custom",
+                        phase.phase_key not in self.DEFAULT_PHASE_TITLES,
+                    )
                 )
-            )
-            phase.compilation_count = int(
-                getattr(src_phase if src_phase is not None else phase, "compilation_count", 0) or 0
-            )
-            phase.last_compilation_date = str(
-                getattr(src_phase if src_phase is not None else phase, "last_compilation_date", "") or ""
-            )
+                phase.compilation_count = int(
+                    getattr(src_phase, "compilation_count", 0) or 0
+                )
+                phase.last_compilation_date = str(
+                    getattr(src_phase, "last_compilation_date", "") or ""
+                )
+
             phase.documentos = self._merge_duplicate_sections_in_docs(
                 phase.documentos, self.section_labels
             )
+            self._sync_phase_custom_flag_from_structure(phase)
 
         self.phases = self._get_phases_in_visual_order()
 
         target_phase = self.get_active_phase()
-        has_any_loaded_doc = any(
-            len(items) > 0
-            for sec, items in target_phase.documentos.items()
-            if sec != self.ATTACHMENTS_SECTION
-        )
-        prev_has_any_doc = any(
-            len(items) > 0
-            for sec, items in prev_docs.items()
-            if sec != self.ATTACHMENTS_SECTION
-        )
-        if not has_any_loaded_doc and prev_has_any_doc:
-            migrated_plan = self.plan_structure_migration_for_docs(prev_docs, plan.target_main_sections)
-            self.apply_structure_migration(migrated_plan, target_phase)
+        if plan is not None:
+            has_any_loaded_doc = any(
+                len(items) > 0
+                for sec, items in target_phase.documentos.items()
+                if sec != self.ATTACHMENTS_SECTION
+            )
+            prev_has_any_doc = any(
+                len(items) > 0
+                for sec, items in prev_docs.items()
+                if sec != self.ATTACHMENTS_SECTION
+            )
+            if not has_any_loaded_doc and prev_has_any_doc:
+                migrated_plan = self.plan_structure_migration_for_docs(
+                    prev_docs, plan.target_main_sections
+                )
+                self.apply_structure_migration(migrated_plan, target_phase)
 
         prev_adj = prev_docs.get(self.ATTACHMENTS_SECTION, [])
         if not target_phase.documentos.get(self.ATTACHMENTS_SECTION) and prev_adj:
@@ -1579,7 +1718,6 @@ class ProjectConfig:
             )
             self._normalize_order(phase)
 
-        self.config_file_path = bundle.config_file_path
         LOGGER.info("Configuración JSON aplicada (%d fase(s)).", len(self.phases))
 
     def load_from_file(self, path: str) -> None:
@@ -2217,6 +2355,10 @@ class PhaseChaptersDialog(QDialog):
 
         chapters.append(key)
         self._working_labels[key] = raw.upper()
+        # Crear un nuevo capítulo pasa la fase a NO-CTE
+        self._converted_phases.add(self._current_key)
+        if callable(self.convert_to_non_cte_callback):
+            self.convert_to_non_cte_callback(self._current_key)
         self.txt_new_chapter.clear()
         self._reload_chapter_list()
         self.list_chapters.setCurrentRow(len(chapters) - 1)
@@ -2261,6 +2403,11 @@ class PhaseChaptersDialog(QDialog):
 
         chapters[row] = target_key
         self._working_labels[target_key] = clean_label.upper()
+        # Renombrar un capítulo (incluso si es por defecto) pasa la fase a NO-CTE
+        if target_key != old_key:
+            self._converted_phases.add(self._current_key)
+            if callable(self.convert_to_non_cte_callback):
+                self.convert_to_non_cte_callback(self._current_key)
         self._reload_chapter_list()
         self.list_chapters.setCurrentRow(row)
 
@@ -2271,6 +2418,10 @@ class PhaseChaptersDialog(QDialog):
         if 0 <= row < len(chapters) and 0 <= new_row < len(chapters):
             ch = chapters.pop(row)
             chapters.insert(new_row, ch)
+            # Cambiar el orden de capítulos pasa la fase a NO-CTE
+            self._converted_phases.add(self._current_key)
+            if callable(self.convert_to_non_cte_callback):
+                self.convert_to_non_cte_callback(self._current_key)
             self._reload_chapter_list()
             self.list_chapters.setCurrentRow(new_row)
 
@@ -4334,14 +4485,14 @@ class CROARMainWindow(QMainWindow):
         if self.config.move_section(sec, delta):
             self._refresh_all()
             self.status_bar.showMessage(
-                f"Capítulo '{self.config.get_section_label(sec)}' reordenado."
+                f"Capítulo '{self.config.get_section_label(sec)}' reordenado (fase NO-CTE)."
             )
 
     def _action_move_section_to(self, sec: str, target_main_idx: int):
         if self.config.move_section_to_index(sec, target_main_idx):
             self._refresh_all()
             self.status_bar.showMessage(
-                f"Capítulo '{self.config.get_section_label(sec)}' movido a posición {target_main_idx + 1}."
+                f"Capítulo '{self.config.get_section_label(sec)}' movido a posición {target_main_idx + 1} (fase NO-CTE)."
             )
 
     def _confirm_structure_migration_dialog(
@@ -4462,6 +4613,9 @@ class CROARMainWindow(QMainWindow):
             if self.config.add_section(name):
                 self._set_current_section(key)
                 self._refresh_all()
+                self.status_bar.showMessage(
+                    f"Capítulo '{self.config.get_section_label(key)}' creado (fase NO-CTE)."
+                )
             else:
                 QMessageBox.warning(self, "Aviso", "La sección ya existe o el nombre no es válido.")
 
@@ -4481,6 +4635,9 @@ class CROARMainWindow(QMainWindow):
                 if self.current_section == old_sec:
                     self._set_current_section(new_key)
                 self._refresh_all()
+                self.status_bar.showMessage(
+                    f"Capítulo renombrado a '{self.config.get_section_label(new_key)}' (fase NO-CTE)."
+                )
             else:
                 QMessageBox.warning(self, "Aviso", "No se pudo renombrar la sección.")
 
@@ -4697,72 +4854,154 @@ class CROARMainWindow(QMainWindow):
         except Exception as exc:
             LOGGER.warning("No se pudo actualizar metadatos visuales/compilación en '%s': %s", json_path, exc)
 
-    def _restore_visual_and_compile_state_from_json(self, json_path: Path) -> None:
-        """Recupera desde el JSON la organización visual y el historial de compilación."""
+    def _restore_visual_and_compile_state_from_json(
+        self, bundle: LoadedJsonBundle, json_path: Optional[Path] = None
+    ) -> None:
+        """Restaura ajustes visuales, historial de compilación y estado de fases tras cargar un JSON."""
         self._ensure_config_extensions()
-        if not json_path.is_file():
-            return
-        try:
-            with json_path.open("r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
-                return
 
-            vis = data.get("organizacion_visual")
-            if isinstance(vis, dict):
-                if "permitir_capitulos_no_cte" in vis:
-                    self.config.allow_non_cte_chapters = bool(vis["permitir_capitulos_no_cte"])
-                self.config.copy_structure_on_new_phase = bool(
-                    vis.get("traer_estructura_al_crear_fase", False)
-                )
-                tab_order = vis.get("orden_pestanas_fases")
-                if isinstance(tab_order, list) and tab_order:
-                    self.config.phase_tab_order = [sanitize_section_key(str(k)) for k in tab_order if k]
-                    self._apply_ordered_phases_from_config()
+        self.config.allow_non_cte_chapters = bool(
+            getattr(bundle, "allow_non_cte_chapters", True)
+        )
+        self.config.copy_structure_on_new_phase = bool(
+            getattr(bundle, "copy_structure_on_new_phase", False)
+        )
+        self.config.phase_tab_order = list(
+            getattr(
+                bundle,
+                "phase_tab_order",
+                [p.phase_key for p in self.config.phases],
+            )
+        )
+        self.config.compilation_count = int(
+            getattr(bundle, "compilation_count", 0) or 0
+        )
+        self.config.last_compilation_date = str(
+            getattr(bundle, "last_compilation_date", "") or ""
+        )
 
-                active_cap = vis.get("capitulo_activo")
-                if isinstance(active_cap, str):
-                    clean_cap = sanitize_section_key(active_cap)
-                    if clean_cap in self.config.documentos:
-                        self._set_current_section(clean_cap)
-
-            hist = data.get("historial_compilacion")
-            if isinstance(hist, dict):
-                self.config.compilation_count = int(hist.get("num_compilaciones", 0) or 0)
-                self.config.last_compilation_date = str(hist.get("ultima_compilacion", "") or "")
-
-            fases_obj = data.get("fases")
-            if isinstance(fases_obj, dict):
-                for p in self.config.phases:
-                    p_raw = fases_obj.get(p.phase_key)
-                    if isinstance(p_raw, dict):
-                        if "es_personalizada" in p_raw:
-                            p.is_custom = bool(p_raw["es_personalizada"])
-                        p_hist = p_raw.get("historial_compilacion")
-                        if isinstance(p_hist, dict):
-                            p.compilation_count = int(p_hist.get("num_compilaciones", 0) or 0)
-                            p.last_compilation_date = str(p_hist.get("ultima_compilacion", "") or "")
-                        p_cap_order = p_raw.get("orden_capitulos")
-                        if isinstance(p_cap_order, list) and p_cap_order:
-                            clean_order = [
-                                sanitize_section_key(str(s))
-                                for s in p_cap_order
-                                if sanitize_section_key(str(s)) in p.documentos
-                                and sanitize_section_key(str(s)) != self.config.ATTACHMENTS_SECTION
+        # Lectura complementaria directa del JSON si se dispone de la ruta
+        target_path = json_path or getattr(bundle, "config_file_path", None)
+        if target_path and Path(target_path).is_file():
+            try:
+                with Path(target_path).open("r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    vis = data.get("organizacion_visual")
+                    if isinstance(vis, dict):
+                        if "permitir_capitulos_no_cte" in vis:
+                            self.config.allow_non_cte_chapters = bool(
+                                vis["permitir_capitulos_no_cte"]
+                            )
+                        if "traer_estructura_al_crear_fase" in vis:
+                            self.config.copy_structure_on_new_phase = bool(
+                                vis["traer_estructura_al_crear_fase"]
+                            )
+                        tab_order = vis.get("orden_pestanas_fases")
+                        if isinstance(tab_order, list) and tab_order:
+                            self.config.phase_tab_order = [
+                                sanitize_section_key(str(k)) for k in tab_order if k
                             ]
-                            if clean_order:
-                                att_key = self.config.ATTACHMENTS_SECTION
-                                adj = p.documentos.get(att_key, [])
-                                rebuilt: Dict[str, List[DocumentItem]] = {
-                                    s: p.documentos[s] for s in clean_order
-                                }
-                                for s, items in p.documentos.items():
-                                    if s not in rebuilt and s != att_key:
-                                        rebuilt[s] = items
-                                rebuilt[att_key] = adj
-                                p.documentos = rebuilt
-        except Exception as exc:
-            LOGGER.warning("No se pudo recuperar estado visual/compilación desde '%s': %s", json_path, exc)
+
+                    hist = data.get("historial_compilacion")
+                    if isinstance(hist, dict):
+                        self.config.compilation_count = int(
+                            hist.get("num_compilaciones", self.config.compilation_count) or 0
+                        )
+                        self.config.last_compilation_date = str(
+                            hist.get("ultima_compilacion", self.config.last_compilation_date) or ""
+                        )
+
+                    fases_obj = data.get("fases")
+                    if isinstance(fases_obj, dict):
+                        for p in self.config.phases:
+                            p_raw = fases_obj.get(p.phase_key)
+                            if isinstance(p_raw, dict):
+                                if "es_personalizada" in p_raw:
+                                    p.is_custom = bool(p_raw["es_personalizada"])
+                                p_hist = p_raw.get("historial_compilacion")
+                                if isinstance(p_hist, dict):
+                                    p.compilation_count = int(
+                                        p_hist.get("num_compilaciones", p.compilation_count) or 0
+                                    )
+                                    p.last_compilation_date = str(
+                                        p_hist.get("ultima_compilacion", p.last_compilation_date) or ""
+                                    )
+                                p_cap_order = p_raw.get("orden_capitulos")
+                                if isinstance(p_cap_order, list) and p_cap_order:
+                                    clean_order = [
+                                        sanitize_section_key(str(s))
+                                        for s in p_cap_order
+                                        if sanitize_section_key(str(s)) in p.documentos
+                                        and sanitize_section_key(str(s)) != self.config.ATTACHMENTS_SECTION
+                                    ]
+                                    if clean_order:
+                                        att_key = self.config.ATTACHMENTS_SECTION
+                                        adj = p.documentos.get(att_key, [])
+                                        rebuilt: Dict[str, List[DocumentItem]] = {
+                                            s: p.documentos[s] for s in clean_order
+                                        }
+                                        for s, items in p.documentos.items():
+                                            if s not in rebuilt and s != att_key:
+                                                rebuilt[s] = items
+                                        rebuilt[att_key] = adj
+                                        p.documentos = rebuilt
+            except Exception as exc:
+                LOGGER.warning(
+                    "No se pudo recuperar estado visual/compilación desde '%s': %s",
+                    target_path,
+                    exc,
+                )
+
+        # Reordenar fases si viene definido en el JSON
+        if self.config.phase_tab_order:
+            phase_map = {p.phase_key: p for p in self.config.phases}
+            ordered_phases: List[PhaseCompilation] = []
+            for p_key in self.config.phase_tab_order:
+                if p_key in phase_map and phase_map[p_key] not in ordered_phases:
+                    ordered_phases.append(phase_map[p_key])
+            for p in self.config.phases:
+                if p not in ordered_phases:
+                    ordered_phases.append(p)
+            self.config.phases = ordered_phases
+
+        # Asegurar que cada fase refleje si sigue siendo CTE o pasa a NO-CTE
+        # según sus capítulos y el orden de los mismos respecto a DEFAULT_PHASE_CHAPTERS
+        for phase in self.config.phases:
+            if getattr(phase, "is_custom", False):
+                phase.is_custom = True
+                continue
+
+            predef = self.config.get_predefined_chapters_for_phase(phase.phase_key)
+            if not predef:
+                phase.is_custom = True
+                continue
+
+            current_main = [
+                sanitize_section_key(k)
+                for k in phase.documentos.keys()
+                if sanitize_section_key(k) != self.config.ATTACHMENTS_SECTION
+            ]
+            expected_main = [sanitize_section_key(c) for c in predef]
+            if current_main != expected_main:
+                phase.is_custom = True
+
+        # Restaurar fase activa y capítulo activo si es válido en la fase
+        if bundle.active_phase_key and any(
+            p.phase_key == bundle.active_phase_key for p in self.config.phases
+        ):
+            self.config.active_phase_key = bundle.active_phase_key
+
+        active_phase = self.config.get_active_phase()
+        available_sections = list(active_phase.documentos.keys())
+        desired_chapter = getattr(bundle, "active_chapter_key", None)
+
+        if desired_chapter and desired_chapter in available_sections:
+            self._set_current_section(desired_chapter, active_phase)
+        elif available_sections:
+            main_secs = self.config.get_main_sections(active_phase)
+            fallback_sec = main_secs[0] if main_secs else available_sections[0]
+            self._set_current_section(fallback_sec, active_phase)
 
     def _action_load_json(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -4808,7 +5047,7 @@ class CROARMainWindow(QMainWindow):
                 plan,
                 non_cte_conversion_callback=self._prompt_convert_phase_to_non_cte,
             )
-            self._restore_visual_and_compile_state_from_json(Path(path))
+            self._restore_visual_and_compile_state_from_json(bundle, Path(path))
 
             # Garantizar que tras restaurar también se cumpla la política CTE / NO-CTE sin perder archivos
             for phase in self.config.phases:
