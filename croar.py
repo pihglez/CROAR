@@ -1001,21 +1001,43 @@ class ProjectConfig:
         return True
 
     def is_protected_section(self, section_name: str, phase_key: Optional[str] = None) -> bool:
-        """Indica si una sección es mínima en la fase actual o es 'adjuntos'."""
-        if section_name == self.ATTACHMENTS_SECTION:
-            return True
-        target_phase = phase_key or self.active_phase_key
-        return section_name in self.get_phase_minimum_chapters(target_phase)
+        """
+        Solo 'adjuntos' está protegido estructuralmente como sección especial.
+        Los capítulos principales (incluidos los por defecto o cargados desde JSON)
+        pueden eliminarse mientras quede al menos un capítulo principal en la fase.
+        """
+        return sanitize_section_key(section_name) == self.ATTACHMENTS_SECTION
 
     def remove_section(self, section_name: str, phase: Optional[PhaseCompilation] = None) -> bool:
-        target_phase_key = phase.phase_key if phase is not None else self.active_phase_key
-        if self.is_protected_section(section_name, target_phase_key):
+        clean_sec = sanitize_section_key(section_name)
+        if not clean_sec or self.is_protected_section(clean_sec):
             return False
-        docs = phase.documentos if phase is not None else self.documentos
-        main_secs = self.get_main_sections(phase)
-        if section_name in docs and len(main_secs) > 1:
-            del docs[section_name]
-            self._normalize_order(phase)
+
+        target_phase = phase if phase is not None else self.get_active_phase()
+        docs = target_phase.documentos
+        main_secs = self.get_main_sections(target_phase)
+
+        if clean_sec in docs and len(main_secs) > 1:
+            del docs[clean_sec]
+
+            # Actualizar también la lista de capítulos registrada para esa fase
+            p_key = sanitize_section_key(target_phase.phase_key)
+            if p_key in self.phase_chapters:
+                self.phase_chapters[p_key] = [
+                    sanitize_section_key(c)
+                    for c in self.phase_chapters[p_key]
+                    if sanitize_section_key(c) != clean_sec
+                ]
+
+            self._normalize_order(target_phase)
+
+            # Si se elimina un capítulo por defecto del CTE (o cualquier capítulo principal),
+            # la estructura de la fase pasa a NO-CTE.
+            predef = self.get_predefined_chapters_for_phase(target_phase.phase_key) or []
+            predef_keys = {sanitize_section_key(c) for c in predef}
+            if clean_sec in predef_keys or not self.is_phase_structure_cte(target_phase):
+                target_phase.is_custom = True
+
             return True
         return False
 
@@ -4368,7 +4390,8 @@ class CROARMainWindow(QMainWindow):
                 act_clear = menu.addAction("🧹 Vaciar documentos del capítulo")
                 act_clear.triggered.connect(lambda: self._action_clear_section(sec))
 
-                if not self.config.is_protected_section(sec) and len(main_secs) > 1:
+                # if not self.config.is_protected_section(sec) and len(main_secs) > 1:
+                if not is_attachments and len(main_secs) > 1:
                     menu.addSeparator()
                     act_del = menu.addAction("🗑️ Eliminar capítulo")
                     act_del.triggered.connect(lambda: self._action_remove_section(sec))
@@ -4652,21 +4675,43 @@ class CROARMainWindow(QMainWindow):
             self._refresh_all()
 
     def _action_remove_section(self, sec: str):
-        if self.config.is_protected_section(sec):
-            QMessageBox.information(
+        if self._is_attachments_section(sec):
+            return
+
+        main_secs = self.config.get_main_sections()
+        if len(main_secs) <= 1:
+            QMessageBox.warning(
                 self,
-                "Capítulo mínimo de fase",
-                f"'{self.config.get_section_label(sec)}' es un capítulo mínimo de esta fase y no puede eliminarse."
+                "Aviso",
+                "Cada fase debe conservar al menos un capítulo principal."
             )
             return
+
+        active_phase = self.config.get_active_phase()
+        sec_label = self.config.get_section_label(sec)
+        predef = self.config.get_predefined_chapters_for_phase(active_phase.phase_key) or []
+        is_cte_default = sanitize_section_key(sec) in {sanitize_section_key(c) for c in predef}
+
+        extra_msg = (
+            "\n\nNota: Este capítulo forma parte de la estructura CTE por defecto; "
+            "al eliminarlo, la fase pasará a NO-CTE."
+            if is_cte_default
+            else ""
+        )
+
         reply = QMessageBox.question(
             self,
             "Eliminar Capítulo",
-            f"¿Eliminar el capítulo '{self.config.get_section_label(sec)}' y su lista de documentos?"
+            f"¿Eliminar el capítulo '{sec_label}' y su lista de documentos?{extra_msg}"
         )
         if reply == QMessageBox.StandardButton.Yes:
-            if self.config.remove_section(sec):
+            if self.config.remove_section(sec, active_phase):
+                if self.current_section == sec:
+                    remaining = self.config.get_main_sections(active_phase)
+                    self._set_current_section(remaining[0] if remaining else self.config.ATTACHMENTS_SECTION, active_phase)
                 self._refresh_all()
+                mode_txt = " (fase pasa a NO-CTE)" if not self.config.is_phase_structure_cte(active_phase) else ""
+                self.status_bar.showMessage(f"Capítulo '{sec_label}' eliminado{mode_txt}.")
 
     def _action_add_files(self, target_section: Optional[str] = None):
         sec = target_section or self.current_section
