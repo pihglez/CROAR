@@ -21,11 +21,12 @@ Compilación PyInstaller:
 
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G."
-__version__="0.1.0"
-__date__   ="30/11/26"
+__version__="0.2.0"
+__date__   ="1/dic/2026"
 
 
 import io
+import os
 import sys
 import math
 import logging
@@ -90,6 +91,7 @@ LOG_PATH = setup_logging()
 
 import json
 import copy
+import subprocess
 from dataclasses import dataclass, field
 from typing import List, Dict, Callable, Optional, Tuple, Any
 
@@ -97,7 +99,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import Destination, NameObject, TextStringObject
 
 from PySide6.QtCore import (Qt, QThread, Signal, QSize, QPoint, QUrl, QRectF,
-    QMarginsF, QByteArray)
+    QMarginsF, QByteArray, QStandardPaths)
 from PySide6.QtGui import (
     QAction, QKeySequence, QDesktopServices, QIcon, QPixmap,
     QPainter, QPen, QColor, QPainterPath, QPdfWriter, QPageSize, QPageLayout, QFont
@@ -2083,18 +2085,323 @@ class PDFCompilerWorker(QThread):
 
 
 # ==============================================================================
+# 3'. IMPLEMENTACIÓN MULTIPLATAFORMA DE CONFIGURACIÓN DE USUARIO
+# ==============================================================================
+
+class UserConfigManager:
+    """Gestiona carpeta y archivos JSON de configuración de usuario en Windows, macOS y Linux."""
+
+    CONFIG_FILENAME = "croar.config"
+    RECENTS_FILENAME = "croar-recents.json"
+    METADATA_FILENAME = "croar-metadata.json"
+    MAX_RECENTS = 10
+
+    def __init__(self, app_dir_name: str = "CROAR") -> None:
+        self.app_dir_name = app_dir_name
+        self.config_dir = self._resolve_config_dir()
+        self.config_path = self.config_dir / self.CONFIG_FILENAME
+        self.recents_path = self.config_dir / self.RECENTS_FILENAME
+        self.metadata_path = self.config_dir / self.METADATA_FILENAME
+
+    def _resolve_config_dir(self) -> Path:
+        base_str = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.AppConfigLocation
+        )
+        if base_str:
+            base_path = Path(base_str)
+            # QStandardPaths suele terminar ya en el nombre de la aplicación
+            if base_path.name.lower() == self.app_dir_name.lower():
+                return base_path
+            return base_path / self.app_dir_name
+
+        if sys.platform.startswith("win"):
+            appdata = os.environ.get("APPDATA")
+            root = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+        elif sys.platform == "darwin":
+            root = Path.home() / "Library" / "Application Support"
+        else:
+            xdg = os.environ.get("XDG_CONFIG_HOME")
+            root = Path(xdg) if xdg else (Path.home() / ".config")
+        return root / self.app_dir_name
+
+    def default_app_config(self) -> Dict[str, Any]:
+        return {
+            "version": 1,
+            "interfaz": {
+                "tema": "sistema",
+                "mostrar_barra_estado": True,
+            },
+            "comportamiento": {
+                "permitir_capitulos_no_cte": True,
+                "traer_estructura_al_crear_fase": False,
+                "confirmar_eliminar_capitulo": True,
+            },
+            "compilacion": {
+                "marcadores_seccion": True,
+                "marcadores_archivo": True,
+                "marcadores_importados": True,
+                "portadas_capitulo": False,
+                "numeracion_paginas": False,
+            },
+        }
+
+    def default_recents_data(self) -> Dict[str, Any]:
+        return {
+            "version": 1,
+            "recientes": [],
+        }
+
+    def default_metadata_data(self) -> Dict[str, Any]:
+        return {
+            "version": 1,
+            "perfil_activo": "Por defecto",
+            "perfiles": {
+                "Por defecto": {
+                    "titulo": "",
+                    "autor": "",
+                    "asunto": "",
+                    "palabras_clave": "",
+                    "creador": "CROAR",
+                    "productor": "CROAR",
+                }
+            },
+        }
+
+    def ensure_initialized(self) -> None:
+        """Crea la carpeta de configuración y los archivos JSON por defecto si no existen."""
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+
+        if not self.config_path.exists():
+            self._write_json(self.config_path, self.default_app_config())
+
+        if not self.recents_path.exists():
+            self._write_json(self.recents_path, self.default_recents_data())
+
+        if not self.metadata_path.exists():
+            self._write_json(self.metadata_path, self.default_metadata_data())
+
+    def _write_json(self, target: Path, payload: Dict[str, Any]) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(target.suffix + ".tmp")
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        tmp_path.replace(target)
+
+    def _read_json(self, target: Path, fallback: Dict[str, Any]) -> Dict[str, Any]:
+        self.ensure_initialized()
+        if not target.exists():
+            return dict(fallback)
+        try:
+            with target.open("r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else dict(fallback)
+        except Exception:
+            return dict(fallback)
+
+    # --- croar.config ---
+
+    def load_app_config(self) -> Dict[str, Any]:
+        defaults = self.default_app_config()
+        data = self._read_json(self.config_path, defaults)
+
+        cleaned: Dict[str, Any] = {}
+        if isinstance(defaults, dict):
+            for key, default_val in defaults.items():
+                if isinstance(default_val, dict):
+                    loaded_val = data.get(key) if isinstance(data, dict) else {}
+                    merged = dict(default_val)
+                    if isinstance(loaded_val, dict):
+                        merged.update(loaded_val)
+                    cleaned[key] = merged
+                else:
+                    if isinstance(data, dict) and key in data:
+                        cleaned[key] = data[key]
+                    else:
+                        cleaned[key] = default_val
+
+        if isinstance(data, dict):
+            for key, val in data.items():
+                if key not in cleaned:
+                    cleaned[key] = dict(val) if isinstance(val, dict) else val
+
+        return cleaned
+
+    def save_app_config(self, config_data: Dict[str, Any]) -> None:
+        self.ensure_initialized()
+        self._write_json(self.config_path, config_data)
+
+    # --- croar-recents.json ---
+
+    def get_recent_files(self) -> List[str]:
+        data = self._read_json(self.recents_path, self.default_recents_data())
+        raw_list = data.get("recientes", [])
+        if not isinstance(raw_list, list):
+            return []
+        cleaned: List[str] = []
+        for item in raw_list:
+            if isinstance(item, str) and item.strip():
+                norm = os.path.abspath(item.strip())
+                if norm not in cleaned:
+                    cleaned.append(norm)
+        return cleaned[: self.MAX_RECENTS]
+
+    def add_recent_file(self, file_path: str) -> List[str]:
+        if not file_path or not str(file_path).strip():
+            return self.get_recent_files()
+        norm = os.path.abspath(str(file_path).strip())
+        recents = [p for p in self.get_recent_files() if os.path.abspath(p) != norm]
+        recents.insert(0, norm)
+        recents = recents[: self.MAX_RECENTS]
+        self._write_json(
+            self.recents_path,
+            {"version": 1, "recientes": recents},
+        )
+        return recents
+
+    # --- croar-metadata.json (agrupados por perfil) ---
+
+    def load_metadata_store(self) -> Dict[str, Any]:
+        data = self._read_json(self.metadata_path, self.default_metadata_data())
+        profiles = data.get("perfiles")
+        if not isinstance(profiles, dict) or not profiles:
+            profiles = dict(self.default_metadata_data()["perfiles"])
+        active = data.get("perfil_activo")
+        if not isinstance(active, str) or active not in profiles:
+            active = next(iter(profiles.keys()))
+        return {
+            "version": 1,
+            "perfil_activo": active,
+            "perfiles": profiles,
+        }
+
+    def get_metadata_profiles(self) -> List[str]:
+        store = self.load_metadata_store()
+        return list(store["perfiles"].keys())
+
+    def get_active_metadata_profile(self) -> str:
+        return self.load_metadata_store()["perfil_activo"]
+
+    def set_active_metadata_profile(self, profile_name: str) -> Dict[str, Any]:
+        store = self.load_metadata_store()
+        if profile_name in store["perfiles"]:
+            store["perfil_activo"] = profile_name
+            self._write_json(self.metadata_path, store)
+        return self.get_profile_metadata(profile_name)
+
+    def get_profile_metadata(self, profile_name: Optional[str] = None) -> Dict[str, str]:
+        store = self.load_metadata_store()
+        target_profile = profile_name or store["perfil_activo"]
+        raw = store["perfiles"].get(target_profile, {})
+        base = {
+            "titulo": "",
+            "autor": "",
+            "asunto": "",
+            "palabras_clave": "",
+            "creador": "CROAR",
+            "productor": "CROAR",
+        }
+        if isinstance(raw, dict):
+            for k in base:
+                if raw.get(k) is not None:
+                    base[k] = str(raw[k])
+        return base
+
+    def save_profile_metadata(
+        self,
+        metadata: Dict[str, str],
+        profile_name: Optional[str] = None,
+        set_as_active: bool = True,
+    ) -> str:
+        store = self.load_metadata_store()
+        name = (profile_name or store["perfil_activo"] or "Por defecto").strip() or "Por defecto"
+        clean_meta = {
+            "titulo": str(metadata.get("titulo", "") or ""),
+            "autor": str(metadata.get("autor", "") or ""),
+            "asunto": str(metadata.get("asunto", "") or ""),
+            "palabras_clave": str(metadata.get("palabras_clave", "") or ""),
+            "creador": str(metadata.get("creador", "CROAR") or "CROAR"),
+            "productor": str(metadata.get("productor", "CROAR") or "CROAR"),
+        }
+        store["perfiles"][name] = clean_meta
+        if set_as_active:
+            store["perfil_activo"] = name
+        self._write_json(self.metadata_path, store)
+        return name
+
+    # --- Abrir carpeta en el explorador ---
+
+    def open_config_folder(self) -> bool:
+        """Crea la carpeta si no existe y la abre en el explorador del sistema."""
+        self.ensure_initialized()
+        if not self.config_dir.exists():
+            return False
+
+        if QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.config_dir))):
+            return True
+
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(str(self.config_dir))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.run(["open", str(self.config_dir)], check=False)
+            else:
+                subprocess.run(["xdg-open", str(self.config_dir)], check=False)
+            return True
+        except Exception:
+            return False
+
+    def remove_recent_file(self, file_path: str) -> List[str]:
+        """Elimina una ruta de la lista de proyectos recientes y guarda croar-recents.json."""
+        if not file_path or not str(file_path).strip():
+            return self.get_recent_files()
+        target_norm = os.path.abspath(str(file_path).strip())
+        updated = [
+            p for p in self.get_recent_files()
+            if os.path.abspath(p) != target_norm
+        ]
+        self._write_json(
+            self.recents_path,
+            {"version": 1, "recientes": updated},
+        )
+        return updated
+
+
+# ==============================================================================
 # 4. WIDGETS PERSONALIZADOS Y DIÁLOGOS
 # ==============================================================================
 
 class MetadataDialog(QDialog):
-    """Diálogo para configurar los metadatos del PDF compilado."""
+    """Diálogo para configurar los metadatos del PDF compilado con perfiles por defecto."""
 
-    def __init__(self, metadata: PdfMetadataConfig, default_title: str, parent=None):
+    def __init__(
+        self,
+        metadata: PdfMetadataConfig,
+        default_title: str,
+        parent=None,
+        user_config: Optional[UserConfigManager] = None,
+    ):
         super().__init__(parent)
         self.setWindowTitle("Metadatos del PDF")
-        self.resize(460, 240)
+        self.resize(490, 275)
+
+        self.user_config = user_config or (
+            getattr(parent, "user_config", None)
+            if parent is not None
+            else UserConfigManager(app_dir_name="CROAR")
+        )
+        self.user_config.ensure_initialized()
 
         layout = QVBoxLayout(self)
+
+        # Selector de perfil de metadatos
+        profile_row = QHBoxLayout()
+        profile_row.addWidget(QLabel("Perfil:"))
+        self.cmb_profile = QComboBox(self)
+        self.cmb_profile.currentTextChanged.connect(self._on_profile_changed)
+        profile_row.addWidget(self.cmb_profile, stretch=1)
+        layout.addLayout(profile_row)
+
+        # Campos del formulario
         form = QFormLayout()
 
         self.txt_title = QLineEdit(metadata.title)
@@ -2115,12 +2422,112 @@ class MetadataDialog(QDialog):
         form.addRow("Palabras clave:", self.txt_keywords)
         layout.addLayout(form)
 
+        # Fila inferior: botón a la izquierda para guardar/cargar por defecto + Aceptar/Cancelar
+        bottom_layout = QHBoxLayout()
+
+        self.btn_defaults = QPushButton("Por defecto", self)
+        defaults_menu = QMenu(self)
+
+        act_load = defaults_menu.addAction("Cargar metadatos por defecto")
+        act_load.triggered.connect(self._load_default_metadata)
+
+        act_save = defaults_menu.addAction("Guardar en metadatos por defecto")
+        act_save.triggered.connect(self._save_default_metadata)
+
+        act_save_profile = defaults_menu.addAction("Guardar como nuevo perfil...")
+        act_save_profile.triggered.connect(self._save_as_new_profile)
+
+        defaults_menu.addSeparator()
+
+        act_apply_profile = defaults_menu.addAction("Aplicar perfil seleccionado a los campos")
+        act_apply_profile.triggered.connect(self._load_default_metadata)
+
+        self.btn_defaults.setMenu(defaults_menu)
+        bottom_layout.addWidget(self.btn_defaults)
+        bottom_layout.addStretch(1)
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        bottom_layout.addWidget(buttons)
+
+        layout.addLayout(bottom_layout)
+
+        self._reload_profiles()
+
+    def _reload_profiles(self, selected_profile: Optional[str] = None) -> None:
+        profiles = self.user_config.get_metadata_profiles()
+        active = selected_profile or self.user_config.get_active_metadata_profile()
+
+        self.cmb_profile.blockSignals(True)
+        self.cmb_profile.clear()
+        self.cmb_profile.addItems(profiles)
+        if active in profiles:
+            self.cmb_profile.setCurrentText(active)
+        self.cmb_profile.blockSignals(False)
+
+    def _collect_fields(self) -> Dict[str, str]:
+        return {
+            "titulo": self.txt_title.text().strip(),
+            "autor": self.txt_author.text().strip(),
+            "asunto": self.txt_subject.text().strip(),
+            "palabras_clave": self.txt_keywords.text().strip(),
+        }
+
+    def _apply_fields(self, data: Dict[str, str]) -> None:
+        self.txt_title.setText(data.get("titulo", ""))
+        self.txt_author.setText(data.get("autor", ""))
+        self.txt_subject.setText(data.get("asunto", ""))
+        self.txt_keywords.setText(data.get("palabras_clave", ""))
+
+    def _on_profile_changed(self, profile_name: str) -> None:
+        if not profile_name:
+            return
+        self.user_config.set_active_metadata_profile(profile_name)
+        meta = self.user_config.get_profile_metadata(profile_name)
+        self._apply_fields(meta)
+
+    def _load_default_metadata(self) -> None:
+        profile_name = self.cmb_profile.currentText().strip() or "Por defecto"
+        meta = self.user_config.get_profile_metadata(profile_name)
+        self._apply_fields(meta)
+
+    def _save_default_metadata(self) -> None:
+        profile_name = self.cmb_profile.currentText().strip() or "Por defecto"
+        saved = self.user_config.save_profile_metadata(
+            self._collect_fields(),
+            profile_name=profile_name,
+            set_as_active=True,
+        )
+        self._reload_profiles(selected_profile=saved)
+        QMessageBox.information(
+            self,
+            "Metadatos guardados",
+            f"Metadatos por defecto guardados en el perfil '{saved}'.",
+        )
+
+    def _save_as_new_profile(self) -> None:
+        name, ok = QInputDialog.getText(
+            self,
+            "Nuevo perfil de metadatos",
+            "Nombre del perfil:",
+            QLineEdit.EchoMode.Normal,
+        )
+        if not ok or not name.strip():
+            return
+        saved = self.user_config.save_profile_metadata(
+            self._collect_fields(),
+            profile_name=name.strip(),
+            set_as_active=True,
+        )
+        self._reload_profiles(selected_profile=saved)
+        QMessageBox.information(
+            self,
+            "Perfil creado",
+            f"Metadatos guardados en el nuevo perfil '{saved}'.",
+        )
 
     def get_metadata(self) -> PdfMetadataConfig:
         return PdfMetadataConfig(
@@ -3314,12 +3721,17 @@ class CROARMainWindow(QMainWindow):
     def __init__(self, log_path: Path):
         super().__init__()
         self.log_path = log_path
+        self.user_config = UserConfigManager(app_dir_name="CROAR")
+        self.user_config.ensure_initialized()
+
         self.config = ProjectConfig()
         self._ensure_config_extensions()
+        self._apply_user_app_config()
+
         self.current_section: str = self.config.get_sections()[0]
         self.worker: Optional[PDFCompilerWorker] = None
 
-        self.setWindowTitle("CROAR - Compilador de Proyectos de Arquitectura")
+        self.setWindowTitle(f"CROAR - {__appname__} - v.{__version__}")
         self.setWindowIcon(QIconProvider.getMainWindowIcon())
         self.resize(1240, 780)
         self.setAcceptDrops(True)
@@ -3879,7 +4291,6 @@ class CROARMainWindow(QMainWindow):
         act_numbers.toggled.connect(self._on_toggle_page_numbers)
         menu.addAction(act_numbers)
 
-        # Separador bajo "Numeración de páginas"
         menu.addSeparator()
 
         beh_menu = menu.addMenu("Comportamiento")
@@ -3902,14 +4313,12 @@ class CROARMainWindow(QMainWindow):
         act_phase_chapters.triggered.connect(self._action_configure_phase_chapters)
         menu.addAction(act_phase_chapters)
 
-        # Separador sobre "Metadatos..."
         menu.addSeparator()
 
         act_meta = QAction("Metadatos...", menu)
         act_meta.triggered.connect(self._action_edit_pdf_metadata)
         menu.addAction(act_meta)
 
-        # Separador bajo "Metadatos..." y submenú "Interfaz"
         menu.addSeparator()
 
         ui_menu = menu.addMenu("Interfaz")
@@ -3919,6 +4328,12 @@ class CROARMainWindow(QMainWindow):
         act_show_toolbar.toggled.connect(self._on_toggle_main_toolbar)
         ui_menu.addAction(act_show_toolbar)
 
+        menu.addSeparator()
+
+        act_open_cfg_dir = QAction("Abrir carpeta de configuración", menu)
+        act_open_cfg_dir.triggered.connect(self._action_open_config_folder)
+        menu.addAction(act_open_cfg_dir)
+
         btn_top_left = self.btn_settings.mapToGlobal(QPoint(0, 0))
         menu_size = menu.sizeHint()
         target_pos = QPoint(btn_top_left.x(), btn_top_left.y() - menu_size.height())
@@ -3926,6 +4341,7 @@ class CROARMainWindow(QMainWindow):
 
     def _on_toggle_copy_structure_on_new_phase(self, checked: bool):
         self.config.copy_structure_on_new_phase = bool(checked)
+        self._save_user_app_config_values(traer_estructura_al_crear_fase=bool(checked))
         estado = "activada" if checked else "desactivada"
         self.status_bar.showMessage(
             f"Opción 'Al crear nueva fase, traer estructura de archivos' {estado}."
@@ -4012,6 +4428,7 @@ class CROARMainWindow(QMainWindow):
             return
         visible = bool(checked)
         tb.setVisible(visible)
+        self._save_user_app_config_values(mostrar_barra_estado=self.status_bar.isVisible())
         estado = "visible" if visible else "oculta"
         self.status_bar.showMessage(f"Barra principal {estado}.")
 
@@ -4030,7 +4447,12 @@ class CROARMainWindow(QMainWindow):
         self.status_bar.showMessage(f"Numeración de páginas {estado}.")
 
     def _action_edit_pdf_metadata(self):
-        dlg = MetadataDialog(self.config.pdf_metadata, self.config.project_name, self)
+        dlg = MetadataDialog(
+            self.config.pdf_metadata,
+            self.config.project_name,
+            self,
+            user_config=self.user_config,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.config.pdf_metadata = dlg.get_metadata()
             self.status_bar.showMessage("Metadatos del PDF actualizados.")
@@ -4047,9 +4469,9 @@ class CROARMainWindow(QMainWindow):
         act_new.setShortcut(QKeySequence.StandardKey.New)
         act_new.triggered.connect(self._action_new_project)
 
-        act_open = QAction("Cargar JSON...", self)
-        act_open.setShortcut(QKeySequence.StandardKey.Open)
-        act_open.triggered.connect(self._action_load_json)
+        self.act_open_json = QAction("Cargar JSON...", self)
+        self.act_open_json.setShortcut(QKeySequence.StandardKey.Open)
+        self.act_open_json.triggered.connect(self._action_load_json)
 
         act_save = QAction("Guardar JSON", self)
         act_save.setShortcut(QKeySequence.StandardKey.Save)
@@ -4065,7 +4487,7 @@ class CROARMainWindow(QMainWindow):
         act_verify.triggered.connect(self._action_verify_all_files)
 
         tb.addAction(act_new)
-        tb.addAction(act_open)
+        tb.addAction(self.act_open_json)
         tb.addAction(act_save)
         tb.addAction(act_save_as)
         tb.addSeparator()
@@ -5049,11 +5471,135 @@ class CROARMainWindow(QMainWindow):
             self._set_current_section(fallback_sec, active_phase)
 
     def _action_load_json(self):
+        self._show_load_json_menu()
+
+    def _show_load_json_menu(self) -> None:
+        """Despliega el menú bajo el botón 'Cargar JSON...' con 'Abrir...' y hasta 10 recientes."""
+        if hasattr(self, "user_config") and self.user_config is not None:
+            self.user_config.ensure_initialized()
+
+        menu = QMenu(self)
+
+        act_open_dialog = menu.addAction("Abrir...")
+        act_open_dialog.triggered.connect(self._open_json_file_dialog)
+
+        recents: List[str] = []
+        if hasattr(self, "user_config") and self.user_config is not None:
+            recents = self.user_config.get_recent_files()[:10]
+
+        if recents:
+            menu.addSeparator()
+            for raw_path in recents:
+                file_name = Path(raw_path).name or raw_path
+                act_recent = menu.addAction(file_name)
+                act_recent.setToolTip(raw_path)
+                act_recent.triggered.connect(
+                    lambda checked=False, p=raw_path: self._handle_recent_json_clicked(p)
+                )
+
+        btn_widget = None
+        if hasattr(self, "main_toolbar") and isinstance(self.main_toolbar, QToolBar):
+            if hasattr(self, "act_open_json"):
+                btn_widget = self.main_toolbar.widgetForAction(self.act_open_json)
+
+        if btn_widget is not None:
+            pos = btn_widget.mapToGlobal(QPoint(0, btn_widget.height()))
+        else:
+            pos = self.mapToGlobal(QPoint(20, 40))
+
+        menu.exec(pos)
+
+    def _open_json_file_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "Cargar Configuración JSON", "", "Archivos JSON (*.json)"
         )
         if path:
             self._load_json_path(path)
+
+    def _handle_recent_json_clicked(self, file_path: str) -> None:
+        """Comprueba si existe el JSON reciente; si no existe lo limpia, o pregunta si cargar/fusionar."""
+        target = Path(file_path)
+        if not target.is_file():
+            if hasattr(self, "user_config") and self.user_config is not None:
+                self.user_config.remove_recent_file(file_path)
+            QMessageBox.warning(
+                self,
+                "Archivo no encontrado",
+                f"El archivo reciente no existe y se ha eliminado de la lista:\n{file_path}",
+            )
+            self.status_bar.showMessage(f"Eliminado de recientes: {target.name}")
+            return
+
+        if not self._project_has_documents():
+            self._load_json_path(str(target))
+            return
+
+        choice = self._confirm_load_or_merge_json(target)
+        if choice == "load":
+            self._load_json_path(str(target))
+        elif choice == "merge":
+            self._merge_json_path(str(target))
+        else:
+            self.status_bar.showMessage("Operación cancelada.")
+
+    def _project_has_documents(self) -> bool:
+        """Indica si el proyecto actual contiene al menos un documento en alguna fase."""
+        for phase in self.config.phases:
+            for items in phase.documentos.values():
+                if items:
+                    return True
+        return False
+
+    def _confirm_load_or_merge_json(self, json_file: Path) -> Optional[str]:
+        """Pregunta si sustituir el proyecto actual o fusionar el JSON con él."""
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Icon.Question)
+        msg.setWindowTitle("Cargar o fusionar configuración JSON")
+        msg.setText(
+            f"El proyecto actual contiene documentos.\n\n"
+            f"¿Cómo desea abrir '{json_file.name}'?"
+        )
+        btn_load = msg.addButton("Cargar (sustituir)", QMessageBox.ButtonRole.AcceptRole)
+        btn_merge = msg.addButton("Fusionar con proyecto actual", QMessageBox.ButtonRole.ActionRole)
+        btn_cancel = msg.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+        msg.setDefaultButton(btn_cancel)
+        msg.exec()
+
+        clicked = msg.clickedButton()
+        if clicked == btn_load:
+            return "load"
+        if clicked == btn_merge:
+            return "merge"
+        return None
+
+    def _merge_json_path(self, path: str) -> None:
+        """Fusiona el JSON indicado con el proyecto activo y actualiza recientes."""
+        try:
+            bundle = self.config.parse_json_bundle(path)
+            self.config.apply_loaded_json_bundle(
+                bundle,
+                plan=None,
+                non_cte_conversion_callback=self._prompt_convert_phase_to_non_cte,
+                merge_mode=True,
+            )
+
+            for phase in self.config.phases:
+                self.config.enforce_non_cte_policy_on_phase(
+                    phase,
+                    allow_conversion_callback=self._prompt_convert_phase_to_non_cte,
+                )
+
+            if hasattr(self, "user_config") and self.user_config is not None:
+                self.user_config.add_recent_file(str(Path(path).resolve()))
+
+            self._set_current_section(self.current_section)
+            self._refresh_all()
+            self.status_bar.showMessage(f"Configuración fusionada: {path}")
+        except Exception as e:
+            LOGGER.error("Error al fusionar JSON '%s':\n%s", path, traceback.format_exc())
+            QMessageBox.critical(
+                self, "Error al fusionar JSON", f"No se pudo fusionar la configuración:\n{e}"
+            )
 
     def _load_json_path(self, path: str):
         try:
@@ -5094,12 +5640,14 @@ class CROARMainWindow(QMainWindow):
             )
             self._restore_visual_and_compile_state_from_json(bundle, Path(path))
 
-            # Garantizar que tras restaurar también se cumpla la política CTE / NO-CTE sin perder archivos
             for phase in self.config.phases:
                 self.config.enforce_non_cte_policy_on_phase(
                     phase,
                     allow_conversion_callback=self._prompt_convert_phase_to_non_cte,
                 )
+
+            if hasattr(self, "user_config") and self.user_config is not None:
+                self.user_config.add_recent_file(str(Path(path).resolve()))
 
             preferred_cap = getattr(self.config, "active_chapter_key", None)
             self._set_current_section(preferred_cap)
@@ -5115,6 +5663,8 @@ class CROARMainWindow(QMainWindow):
                 target = Path(self.config.config_file_path)
                 self.config.save_to_file(str(target))
                 self._persist_visual_and_compile_state_to_json(target)
+                if hasattr(self, "user_config") and self.user_config is not None:
+                    self.user_config.add_recent_file(str(target.resolve()))
                 self.status_bar.showMessage(f"Guardado en {self.config.config_file_path}")
             except Exception as e:
                 LOGGER.error("Error al guardar JSON:\n%s", traceback.format_exc())
@@ -5132,6 +5682,8 @@ class CROARMainWindow(QMainWindow):
                 target = Path(path)
                 self.config.save_to_file(str(target))
                 self._persist_visual_and_compile_state_to_json(target)
+                if hasattr(self, "user_config") and self.user_config is not None:
+                    self.user_config.add_recent_file(str(target.resolve()))
                 self.status_bar.showMessage(f"Configuración guardada en {path}")
             except Exception as e:
                 LOGGER.error("Error al guardar JSON como '%s':\n%s", path, traceback.format_exc())
@@ -5234,6 +5786,7 @@ class CROARMainWindow(QMainWindow):
 
     def _on_toggle_allow_non_cte_chapters(self, checked: bool) -> None:
         self.config.allow_non_cte_chapters = bool(checked)
+        self._save_user_app_config_values(permitir_capitulos_no_cte=bool(checked))
         if not checked:
             active_phase = self.config.get_active_phase()
             self.config.enforce_non_cte_policy_on_phase(
@@ -5250,9 +5803,57 @@ class CROARMainWindow(QMainWindow):
             mode = "CTE" if self.config.is_phase_structure_cte() else "NO-CTE"
             self.lbl_structure_header.setText(f"ESTRUCTURA DOCUMENTAL ({mode})")
 
+    def _apply_user_app_config(self) -> None:
+        if not hasattr(self, "user_config") or self.user_config is None:
+            return
+        app_cfg = self.user_config.load_app_config()
+        comp = app_cfg.get("comportamiento", {})
+        if isinstance(comp, dict):
+            if "permitir_capitulos_no_cte" in comp:
+                self.config.allow_non_cte_chapters = bool(comp["permitir_capitulos_no_cte"])
+            if "traer_estructura_al_crear_fase" in comp:
+                self.config.copy_structure_on_new_phase = bool(comp["traer_estructura_al_crear_fase"])
+
+    def _save_user_app_config_values(
+        self,
+        permitir_capitulos_no_cte: Optional[bool] = None,
+        traer_estructura_al_crear_fase: Optional[bool] = None,
+        mostrar_barra_estado: Optional[bool] = None,
+    ) -> None:
+        if not hasattr(self, "user_config") or self.user_config is None:
+            return
+        data = self.user_config.load_app_config()
+        comp = data.setdefault("comportamiento", {})
+        ui = data.setdefault("interfaz", {})
+        if permitir_capitulos_no_cte is not None:
+            comp["permitir_capitulos_no_cte"] = bool(permitir_capitulos_no_cte)
+        if traer_estructura_al_crear_fase is not None:
+            comp["traer_estructura_al_crear_fase"] = bool(traer_estructura_al_crear_fase)
+        if mostrar_barra_estado is not None:
+            ui["mostrar_barra_estado"] = bool(mostrar_barra_estado)
+        self.user_config.save_app_config(data)
+
+    def _action_open_config_folder(self) -> None:
+        if not hasattr(self, "user_config") or self.user_config is None:
+            return
+        opened = self.user_config.open_config_folder()
+        if opened:
+            self.status_bar.showMessage(f"Carpeta de configuración: {self.user_config.config_dir}")
+        else:
+            QMessageBox.warning(
+                self,
+                "Carpeta de configuración",
+                f"No se pudo abrir automáticamente:\n{self.user_config.config_dir}"
+            )
+
+    def _get_recent_json_files(self) -> List[str]:
+        if not hasattr(self, "user_config") or self.user_config is None:
+            return []
+        return self.user_config.get_recent_files()
+
 
 # ==============================================================================
-# 6. PUNTO DE ENTRADA SEGURO (CON MANEJO GLOBAL DE EXCEPCIONES)
+# 7. PUNTO DE ENTRADA SEGURO (CON MANEJO GLOBAL DE EXCEPCIONES)
 # ==============================================================================
 
 def _install_exception_hook(log_path: Path):

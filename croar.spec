@@ -1,12 +1,20 @@
 # -*- mode: python ; coding: utf-8 -*-
-
+# from PyInstaller.utils.hooks import collect_submodules
+# from PyInstaller.utils.hooks import collect_all
+# hidden_imports = collect_submodules('pypdf')
+# pyside6_datas, pyside6_binaries, pyside6_hiddenimports = (
+#     collect_all('PySide6')
+# )
 
 a = Analysis(
     ['croar.py'],
-    pathex=[],
+    pathex=['.'],
     binaries=[],
     datas=[],
-    hiddenimports=[],
+    hiddenimports=[
+        'pypdf',
+    ],
+##    hiddenimports=hidden_imports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
