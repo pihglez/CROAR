@@ -1313,6 +1313,30 @@ class ProjectConfig:
             return True
         return False
 
+    def replace_document(self, section: str, index: int, new_file_path: str) -> Optional[int]:
+        """
+        Sustituye el archivo de un documento existente conservando su marcador,
+        rango, descripción y flags. Devuelve el nuevo índice del elemento en la
+        sección (útil cuando 'adjuntos' se reordena alfabéticamente), o None si falla.
+        """
+        items = self.documentos.get(section)
+        if not items or not (0 <= index < len(items)):
+            return None
+
+        target_item = items[index]
+        target_item.file_path = str(Path(new_file_path))
+        target_item.refresh_metadata()
+
+        if section == self.ATTACHMENTS_SECTION:
+            self.sort_attachments()
+            try:
+                return self.documentos[section].index(target_item)
+            except ValueError:
+                return index
+
+        self._normalize_order()
+        return index
+
     def remove_document(self, section: str, index: int) -> bool:
         items = self.documentos.get(section)
         if items and 0 <= index < len(items):
@@ -5021,6 +5045,9 @@ class CROARMainWindow(QMainWindow):
         act_desc = menu.addAction("📝 Editar descripción...")
         act_desc.triggered.connect(lambda: self._action_edit_description_dialog(row))
 
+        act_replace = menu.addAction("🔄 Reemplazar archivo...")
+        act_replace.triggered.connect(lambda: self._action_replace_file(row))
+
         if not is_att:
             act_dup = menu.addAction("📋 Duplicar en este capítulo (para otro rango)")
             act_dup.triggered.connect(lambda: self._action_duplicate_doc(row))
@@ -5070,6 +5097,45 @@ class CROARMainWindow(QMainWindow):
         act_remove.triggered.connect(lambda: self._action_remove_doc(row))
 
         menu.exec(self.list_stack.viewport().mapToGlobal(pos))
+
+    def _action_replace_file(self, row: int):
+        section = self.current_section
+        items = self.config.documentos.get(section, [])
+        if not (0 <= row < len(items)):
+            return
+
+        doc_item = items[row]
+        is_att = self._is_attachments_section(section)
+        file_filter = "Todos los archivos (*.*)" if is_att else "Archivos PDF (*.pdf)"
+        dialog_title = (
+            f"Reemplazar archivo adjunto: {Path(doc_item.file_path).name}"
+            if is_att
+            else f"Reemplazar PDF: {Path(doc_item.file_path).name}"
+        )
+
+        new_path, _ = QFileDialog.getOpenFileName(self, dialog_title, "", file_filter)
+        if not new_path:
+            return
+
+        new_row = self.config.replace_document(section, row, new_path)
+        if new_row is None:
+            return
+
+        LOGGER.info(
+            "Reemplazado archivo en '%s' (fila %d -> %d): '%s'",
+            section, row, new_row, new_path
+        )
+        self._set_current_section(section)
+        self._refresh_all()
+
+        if 0 <= new_row < self.list_stack.count():
+            self.list_stack.setCurrentRow(new_row)
+            self.list_stack.scrollToItem(self.list_stack.item(new_row))
+            self.list_stack.refresh_selection_states()
+
+        self.status_bar.showMessage(
+            f"Archivo reemplazado por '{Path(new_path).name}' (marcador conservado)."
+        )
 
     def _action_open_with_system(self, doc_item: DocumentItem):
         if not doc_item.exists:
