@@ -62,7 +62,14 @@ def get_log_file_path() -> Path:
 
 
 def setup_logging() -> Path:
-    """Configura el logger para guardar trazas de arranque, UI y compilación."""
+    """Configura el logger para guardar trazas de arranque, UI y compilación.
+       TODO:
+       Arranque antes de CROARMainWindow: el arranque inicial (setup_logging())
+       ya ocurre al importar el módulo antes de crear la ventana; si se quiere que al
+       abrir la aplicación respete "activar_log" desde el primer instante antes del
+       primer LOGGER.info(...) de CROARMainWindow, hay que modificar el código y leer
+       croar.config también en el arranque.
+    """
     log_path = get_log_file_path()
     LOGGER.setLevel(logging.DEBUG)
     LOGGER.handlers.clear()
@@ -2160,6 +2167,7 @@ class UserConfigManager:
                 "permitir_capitulos_no_cte": True,
                 "traer_estructura_al_crear_fase": False,
                 "confirmar_eliminar_capitulo": True,
+                "activar_log": True,
             },
             "compilacion": {
                 "marcadores_seccion": True,
@@ -4449,7 +4457,6 @@ class CROARMainWindow(QMainWindow):
         bookmarks_menu.addAction(act_file)
         bookmarks_menu.addAction(act_imp)
 
-        # menu.addSeparator()
         act_index = QAction("Generar índice numerado", menu)
         act_index.setCheckable(True)
         act_index.setChecked(False)
@@ -4470,10 +4477,6 @@ class CROARMainWindow(QMainWindow):
         act_numbers.toggled.connect(self._on_toggle_page_numbers)
         menu.addAction(act_numbers)
 
-        # menu.addSeparator()
-
-        # menu.addSeparator()
-
         menu.addSeparator()
 
         ui_menu = menu.addMenu("Interfaz")
@@ -4482,8 +4485,6 @@ class CROARMainWindow(QMainWindow):
         act_show_toolbar.setChecked(self._is_main_toolbar_visible())
         act_show_toolbar.toggled.connect(self._on_toggle_main_toolbar)
         ui_menu.addAction(act_show_toolbar)
-
-        # menu.addSeparator()
 
         beh_menu = menu.addMenu("Comportamiento")
 
@@ -4509,6 +4510,12 @@ class CROARMainWindow(QMainWindow):
         act_bring_struct.toggled.connect(self._on_toggle_copy_structure_on_new_phase)
         beh_menu.addAction(act_bring_struct)
 
+        act_enable_log = QAction("Activar log", beh_menu)
+        act_enable_log.setCheckable(True)
+        act_enable_log.setChecked(bool(getattr(self, "logging_enabled", True)))
+        act_enable_log.toggled.connect(self._on_toggle_logging)
+        beh_menu.addAction(act_enable_log)
+
         act_open_cfg_dir = QAction("Abrir carpeta de configuración", menu)
         act_open_cfg_dir.triggered.connect(self._action_open_config_folder)
         menu.addAction(act_open_cfg_dir)
@@ -4517,6 +4524,27 @@ class CROARMainWindow(QMainWindow):
         menu_size = menu.sizeHint()
         target_pos = QPoint(btn_top_left.x(), btn_top_left.y() - menu_size.height())
         menu.exec(target_pos)
+
+    def _set_logging_enabled_runtime(self, enabled: bool) -> None:
+        self.logging_enabled = bool(enabled)
+        LOGGER.disabled = not self.logging_enabled
+        if self.logging_enabled:
+            LOGGER.setLevel(logging.DEBUG)
+            if not LOGGER.handlers:
+                setup_logging()
+            for h in LOGGER.handlers:
+                h.setLevel(logging.DEBUG)
+        else:
+            LOGGER.setLevel(logging.CRITICAL + 1)
+
+    def _on_toggle_logging(self, checked: bool) -> None:
+        enabled = bool(checked)
+        estado = "activado" if enabled else "desactivado"
+        info = f"Registro de log {estado}."
+        LOGGER.info(info)
+        self._set_logging_enabled_runtime(enabled)
+        self._save_user_app_config_values(activar_log=enabled)
+        self.status_bar.showMessage(info)
 
     def _on_toggle_copy_structure_on_new_phase(self, checked: bool):
         self.config.copy_structure_on_new_phase = bool(checked)
@@ -6025,7 +6053,9 @@ class CROARMainWindow(QMainWindow):
             self.lbl_structure_header.setText(f"ESTRUCTURA DOCUMENTAL ({mode})")
 
     def _apply_user_app_config(self) -> None:
+        self.logging_enabled = True
         if not hasattr(self, "user_config") or self.user_config is None:
+            self._set_logging_enabled_runtime(True)
             return
         app_cfg = self.user_config.load_app_config()
         comp = app_cfg.get("comportamiento", {})
@@ -6034,12 +6064,16 @@ class CROARMainWindow(QMainWindow):
                 self.config.allow_non_cte_chapters = bool(comp["permitir_capitulos_no_cte"])
             if "traer_estructura_al_crear_fase" in comp:
                 self.config.copy_structure_on_new_phase = bool(comp["traer_estructura_al_crear_fase"])
+            self._set_logging_enabled_runtime(bool(comp.get("activar_log", True)))
+        else:
+            self._set_logging_enabled_runtime(True)
 
     def _save_user_app_config_values(
         self,
         permitir_capitulos_no_cte: Optional[bool] = None,
         traer_estructura_al_crear_fase: Optional[bool] = None,
         mostrar_barra_estado: Optional[bool] = None,
+        activar_log: Optional[bool] = None,
     ) -> None:
         if not hasattr(self, "user_config") or self.user_config is None:
             return
@@ -6050,6 +6084,8 @@ class CROARMainWindow(QMainWindow):
             comp["permitir_capitulos_no_cte"] = bool(permitir_capitulos_no_cte)
         if traer_estructura_al_crear_fase is not None:
             comp["traer_estructura_al_crear_fase"] = bool(traer_estructura_al_crear_fase)
+        if activar_log is not None:
+            comp["activar_log"] = bool(activar_log)
         if mostrar_barra_estado is not None:
             ui["mostrar_barra_estado"] = bool(mostrar_barra_estado)
         self.user_config.save_app_config(data)
