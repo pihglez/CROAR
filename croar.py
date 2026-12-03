@@ -21,7 +21,7 @@ Compilación PyInstaller:
 
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G."
-__version__="0.2.0"
+__version__="0.2.5"
 __date__   ="1/dic/2026"
 
 
@@ -3444,11 +3444,125 @@ class QIconProvider:
 
 
 DARK_DASHBOARD_QSS = """
-QMainWindow, QDialog {
+QMainWindow, QDialog, QMessageBox, QInputDialog {
     background-color: #16181d;
     color: #e2e8f0;
     font-family: "Segoe UI", "Inter", "Roboto", sans-serif;
     font-size: 13px;
+}
+QMessageBox QLabel, QInputDialog QLabel {
+    color: #e2e8f0;
+    background-color: transparent;
+}
+QInputDialog QLineEdit, QInputDialog QComboBox, QInputDialog QSpinBox {
+    background-color: #14161b;
+    color: #f8fafc;
+    border: 1px solid #374151;
+    border-radius: 5px;
+    padding: 4px 8px;
+}
+QCheckBox {
+    color: #e2e8f0;
+    spacing: 6px;
+}
+QCheckBox:disabled {
+    color: #71717a;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid #64748b;
+    background-color: #14161b;
+}
+QCheckBox::indicator:hover {
+    border-color: #60a5fa;
+    background-color: #1e293b;
+}
+QCheckBox::indicator:checked {
+    border: 1px solid #3b82f6;
+    background-color: #2563eb;
+    image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' d='M3.2 8.4l3.2 3.2 6.4-7.2'/%3E%3C/svg%3E");
+}
+QCheckBox::indicator:checked:hover {
+    border-color: #93c5fd;
+    background-color: #1d4ed8;
+    image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' d='M3.2 8.4l3.2 3.2 6.4-7.2'/%3E%3C/svg%3E");
+}
+QCheckBox::indicator:disabled {
+    border-color: #3f3f46;
+    background-color: #18181b;
+}
+QCheckBox::indicator:checked:disabled {
+    border-color: #475569;
+    background-color: #334155;
+    image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' d='M3.2 8.4l3.2 3.2 6.4-7.2'/%3E%3C/svg%3E");
+}
+QSplitter::handle {
+    background-color: #262a34;
+    border-radius: 2px;
+}
+QSplitter::handle:horizontal {
+    width: 4px;
+    margin: 2px 1px;
+}
+QSplitter::handle:vertical {
+    height: 4px;
+    margin: 1px 2px;
+}
+QSplitter::handle:hover {
+    background-color: #3b82f6;
+}
+QSplitter::handle:pressed {
+    background-color: #2563eb;
+}
+QScrollBar:vertical {
+    background-color: #16181d;
+    width: 12px;
+    margin: 2px;
+    border-radius: 6px;
+}
+QScrollBar::handle:vertical {
+    background-color: #353b48;
+    min-height: 28px;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical:hover {
+    background-color: #4b5563;
+}
+QScrollBar::handle:vertical:pressed {
+    background-color: #3b82f6;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+    width: 0px;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+}
+QScrollBar:horizontal {
+    background-color: #16181d;
+    height: 12px;
+    margin: 2px;
+    border-radius: 6px;
+}
+QScrollBar::handle:horizontal {
+    background-color: #353b48;
+    min-width: 28px;
+    border-radius: 5px;
+}
+QScrollBar::handle:horizontal:hover {
+    background-color: #4b5563;
+}
+QScrollBar::handle:horizontal:pressed {
+    background-color: #3b82f6;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    height: 0px;
+    width: 0px;
+}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: transparent;
 }
 QToolBar {
     background-color: #1e2128;
@@ -3592,7 +3706,7 @@ QLabel#CardSubtitle {
     font-size: 11px;
 }
 QLabel#CardMeta {
-    color: #64748b;
+    color: #94a3b8;
     font-size: 11px;
 }
 QLabel#IncludedBadge {
@@ -3635,15 +3749,22 @@ QLabel#ErrorBadge {
     font-size: 10px;
     font-weight: 700;
 }
-QLineEdit, QComboBox {
+QLineEdit, QComboBox, QSpinBox {
     background-color: #14161b;
     color: #f8fafc;
     border: 1px solid #374151;
     border-radius: 5px;
     padding: 4px 8px;
 }
-QLineEdit:focus, QComboBox:focus {
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
     border-color: #3b82f6;
+}
+QComboBox QAbstractItemView {
+    background-color: #1e2128;
+    color: #f8fafc;
+    selection-background-color: #2563eb;
+    selection-color: #ffffff;
+    border: 1px solid #374151;
 }
 QPushButton {
     background-color: #262a34;
@@ -3706,6 +3827,17 @@ QStatusBar {
     background-color: #121418;
     color: #94a3b8;
     border-top: 1px solid #262a34;
+}
+QMenu::item:disabled {
+    color: #64748b;
+    background-color: transparent;
+}
+QMenu::item:selected:disabled {
+    color: #64748b;
+    background-color: transparent;
+}
+QMenu::indicator:disabled {
+    opacity: 0.45;
 }
 """
 
@@ -4275,7 +4407,12 @@ class CROARMainWindow(QMainWindow):
         bookmarks_menu.addAction(act_file)
         bookmarks_menu.addAction(act_imp)
 
-        menu.addSeparator()
+        # menu.addSeparator()
+        act_index = QAction("Generar índice numerado", menu)
+        act_index.setCheckable(True)
+        act_index.setChecked(False)
+        act_index.setEnabled(False)
+        menu.addAction(act_index)
 
         act_covers = QAction("Portadas por capítulo CTE", menu)
         act_covers.setCheckable(True)
@@ -4291,9 +4428,32 @@ class CROARMainWindow(QMainWindow):
         act_numbers.toggled.connect(self._on_toggle_page_numbers)
         menu.addAction(act_numbers)
 
+        # menu.addSeparator()
+
+        # menu.addSeparator()
+
         menu.addSeparator()
 
+        ui_menu = menu.addMenu("Interfaz")
+        act_show_toolbar = QAction("Mostrar barra principal", ui_menu)
+        act_show_toolbar.setCheckable(True)
+        act_show_toolbar.setChecked(self._is_main_toolbar_visible())
+        act_show_toolbar.toggled.connect(self._on_toggle_main_toolbar)
+        ui_menu.addAction(act_show_toolbar)
+
+        # menu.addSeparator()
+        
         beh_menu = menu.addMenu("Comportamiento")
+
+        act_phase_chapters = QAction("Capítulos por fase...", menu)
+        act_phase_chapters.triggered.connect(self._action_configure_phase_chapters)
+        menu.addAction(act_phase_chapters)
+        
+        act_meta = QAction("Metadatos...", menu)
+        act_meta.triggered.connect(self._action_edit_pdf_metadata)
+        menu.addAction(act_meta)
+
+        menu.addSeparator()
 
         act_allow_non_cte = QAction("Permitir capítulos no-CTE", beh_menu)
         act_allow_non_cte.setCheckable(True)
@@ -4306,29 +4466,6 @@ class CROARMainWindow(QMainWindow):
         act_bring_struct.setChecked(bool(getattr(self.config, "copy_structure_on_new_phase", False)))
         act_bring_struct.toggled.connect(self._on_toggle_copy_structure_on_new_phase)
         beh_menu.addAction(act_bring_struct)
-
-        menu.addSeparator()
-
-        act_phase_chapters = QAction("Capítulos por fase...", menu)
-        act_phase_chapters.triggered.connect(self._action_configure_phase_chapters)
-        menu.addAction(act_phase_chapters)
-
-        menu.addSeparator()
-
-        act_meta = QAction("Metadatos...", menu)
-        act_meta.triggered.connect(self._action_edit_pdf_metadata)
-        menu.addAction(act_meta)
-
-        menu.addSeparator()
-
-        ui_menu = menu.addMenu("Interfaz")
-        act_show_toolbar = QAction("Mostrar barra principal", ui_menu)
-        act_show_toolbar.setCheckable(True)
-        act_show_toolbar.setChecked(self._is_main_toolbar_visible())
-        act_show_toolbar.toggled.connect(self._on_toggle_main_toolbar)
-        ui_menu.addAction(act_show_toolbar)
-
-        menu.addSeparator()
 
         act_open_cfg_dir = QAction("Abrir carpeta de configuración", menu)
         act_open_cfg_dir.triggered.connect(self._action_open_config_folder)
@@ -4469,18 +4606,18 @@ class CROARMainWindow(QMainWindow):
         act_new.setShortcut(QKeySequence.StandardKey.New)
         act_new.triggered.connect(self._action_new_project)
 
-        self.act_open_json = QAction("Cargar JSON...", self)
+        self.act_open_json = QAction("Cargar Proyecto...", self)
         self.act_open_json.setShortcut(QKeySequence.StandardKey.Open)
         self.act_open_json.triggered.connect(self._action_load_json)
 
-        act_save = QAction("Guardar JSON", self)
+        act_save = QAction("Guardar Proyecto", self)
         act_save.setShortcut(QKeySequence.StandardKey.Save)
         act_save.triggered.connect(self._action_save_json)
 
-        act_save_as = QAction("Guardar JSON como...", self)
+        act_save_as = QAction("Guardar Proyecto como...", self)
         act_save_as.triggered.connect(self._action_save_json_as)
 
-        act_rename_proj = QAction("Nombre Proyecto", self)
+        act_rename_proj = QAction("Nombre de Proyecto", self)
         act_rename_proj.triggered.connect(self._action_rename_project)
 
         act_verify = QAction("Verificar Archivos", self)
