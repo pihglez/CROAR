@@ -92,6 +92,7 @@ LOG_PATH = setup_logging()
 import json
 import copy
 import subprocess
+import struct
 from dataclasses import dataclass, field
 from typing import List, Dict, Callable, Optional, Tuple, Any
 
@@ -99,7 +100,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import Destination, NameObject, TextStringObject
 
 from PySide6.QtCore import (Qt, QThread, Signal, QSize, QPoint, QUrl, QRectF,
-    QMarginsF, QByteArray, QStandardPaths)
+    QMarginsF, QByteArray, QStandardPaths, QResource)
 from PySide6.QtGui import (
     QAction, QKeySequence, QDesktopServices, QIcon, QPixmap,
     QPainter, QPen, QColor, QPainterPath, QPdfWriter, QPageSize, QPageLayout, QFont
@@ -3413,6 +3414,24 @@ class QIconProvider:
     MAIN_WINDOW_ICON = """
 <svg width="800px" height="800px" viewBox="0 0 36 36" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" aria-hidden="true" role="img" class="iconify iconify--twemoji" preserveAspectRatio="xMidYMid meet"><path fill="#C6E5B3" d="M36 22c0 7.456-8.059 12-18 12S0 29.456 0 22S8.059 7 18 7s18 7.544 18 15z"></path><path fill="#77B255" d="M31.755 12.676A5.986 5.986 0 0 0 34 8a6 6 0 0 0-11.851-1.315A11.785 11.785 0 0 0 18 5.927c-1.465 0-2.861.275-4.149.758A6 6 0 0 0 2 8c0 1.891.877 3.576 2.245 4.676C1.6 15.356 0 18.685 0 22c0 7.456 8.059 1 18 1s18 6.456 18-1c0-3.315-1.6-6.644-4.245-9.324z"></path><circle fill="#FFF" cx="7.5" cy="7.5" r="3.5"></circle><circle fill="#292F33" cx="7.5" cy="7.5" r="1.5"></circle><circle fill="#FFF" cx="28.5" cy="7.5" r="3.5"></circle><circle fill="#292F33" cx="28.5" cy="7.5" r="1.5"></circle><circle fill="#5C913B" cx="14" cy="20" r="1"></circle><circle fill="#5C913B" cx="22" cy="20" r="1"></circle></svg>
     """
+    CHECKBOX_CHECK_SVG = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <path fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M3 8.5l3.2 3.2 6.8-7.4"/>
+</svg>
+    """
+
+    TAB_CLOSE_SVG = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <path fill="none" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round" d="M4 4l8 8M12 4l-8 8"/>
+</svg>
+    """
+
+    TAB_CLOSE_HOVER_SVG = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <path fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" d="M4 4l8 8M12 4l-8 8"/>
+</svg>
+    """
+
 
     @staticmethod
     def _svg_to_icon(svg_content: str) -> QIcon:
@@ -3461,6 +3480,7 @@ QInputDialog QLineEdit, QInputDialog QComboBox, QInputDialog QSpinBox {
     border-radius: 5px;
     padding: 4px 8px;
 }
+/*
 QCheckBox {
     color: #e2e8f0;
     spacing: 6px;
@@ -3482,12 +3502,10 @@ QCheckBox::indicator:hover {
 QCheckBox::indicator:checked {
     border: 1px solid #3b82f6;
     background-color: #2563eb;
-    image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' d='M3.2 8.4l3.2 3.2 6.4-7.2'/%3E%3C/svg%3E");
 }
 QCheckBox::indicator:checked:hover {
     border-color: #93c5fd;
     background-color: #1d4ed8;
-    image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' d='M3.2 8.4l3.2 3.2 6.4-7.2'/%3E%3C/svg%3E");
 }
 QCheckBox::indicator:disabled {
     border-color: #3f3f46;
@@ -3496,8 +3514,8 @@ QCheckBox::indicator:disabled {
 QCheckBox::indicator:checked:disabled {
     border-color: #475569;
     background-color: #334155;
-    image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' d='M3.2 8.4l3.2 3.2 6.4-7.2'/%3E%3C/svg%3E");
 }
+*/
 QSplitter::handle {
     background-color: #262a34;
     border-radius: 2px;
@@ -4442,13 +4460,13 @@ class CROARMainWindow(QMainWindow):
         ui_menu.addAction(act_show_toolbar)
 
         # menu.addSeparator()
-        
+
         beh_menu = menu.addMenu("Comportamiento")
 
         act_phase_chapters = QAction("Capítulos por fase...", menu)
         act_phase_chapters.triggered.connect(self._action_configure_phase_chapters)
         menu.addAction(act_phase_chapters)
-        
+
         act_meta = QAction("Metadatos...", menu)
         act_meta.triggered.connect(self._action_edit_pdf_metadata)
         menu.addAction(act_meta)
