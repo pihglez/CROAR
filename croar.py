@@ -29,6 +29,7 @@ import io
 import os
 import sys
 import math
+import json
 import logging
 import traceback
 from pathlib import Path
@@ -61,6 +62,56 @@ def get_log_file_path() -> Path:
         return fallback
 
 
+def _resolve_startup_config_dir() -> Path:
+    """
+    Resuelve la carpeta de configuración 'CROAR' en el arranque temprano,
+    antes de instanciar QApplication, usando la misma lógica multiplataforma
+    que UserConfigManager.
+    """
+    app_dir_name = "CROAR"
+    if sys.platform.startswith("win"):
+        appdata = os.environ.get("APPDATA")
+        root = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        root = Path.home() / "Library" / "Application Support"
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        root = Path(xdg) if xdg else (Path.home() / ".config")
+    return root / app_dir_name
+
+
+def read_startup_log_enabled() -> bool:
+    """
+    Lee 'comportamiento.activar_log' desde croar.config al arrancar.
+    Si el archivo aún no existe o no puede leerse, devuelve True por defecto.
+    """
+    cfg_path = _resolve_startup_config_dir() / "croar.config"
+    if not cfg_path.is_file():
+        return True
+    try:
+        with cfg_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            comp = data.get("comportamiento")
+            if isinstance(comp, dict) and "activar_log" in comp:
+                return bool(comp["activar_log"])
+    except Exception:
+        pass
+    return True
+
+
+def apply_logging_enabled_state(enabled: bool) -> None:
+    """Activa o desactiva el logger global en cualquier momento."""
+    active = bool(enabled)
+    LOGGER.disabled = not active
+    if active:
+        LOGGER.setLevel(logging.DEBUG)
+        for handler in LOGGER.handlers:
+            handler.setLevel(logging.DEBUG)
+    else:
+        LOGGER.setLevel(logging.CRITICAL + 1)
+
+
 def setup_logging() -> Path:
     """Configura el logger para guardar trazas de arranque, UI y compilación.
        TODO:
@@ -84,6 +135,9 @@ def setup_logging() -> Path:
     file_handler.setFormatter(formatter)
     LOGGER.addHandler(file_handler)
 
+    startup_log_enabled = read_startup_log_enabled()
+    apply_logging_enabled_state(startup_log_enabled)
+
     LOGGER.info("==========================================================")
     LOGGER.info(
         "Iniciando CROAR | Python %s | Frozen=%s",
@@ -96,7 +150,6 @@ def setup_logging() -> Path:
 
 LOG_PATH = setup_logging()
 
-import json
 import copy
 import subprocess
 import struct
@@ -4527,15 +4580,9 @@ class CROARMainWindow(QMainWindow):
 
     def _set_logging_enabled_runtime(self, enabled: bool) -> None:
         self.logging_enabled = bool(enabled)
-        LOGGER.disabled = not self.logging_enabled
-        if self.logging_enabled:
-            LOGGER.setLevel(logging.DEBUG)
-            if not LOGGER.handlers:
-                setup_logging()
-            for h in LOGGER.handlers:
-                h.setLevel(logging.DEBUG)
-        else:
-            LOGGER.setLevel(logging.CRITICAL + 1)
+        if self.logging_enabled and not LOGGER.handlers:
+            setup_logging()
+        apply_logging_enabled_state(self.logging_enabled)
 
     def _on_toggle_logging(self, checked: bool) -> None:
         enabled = bool(checked)
