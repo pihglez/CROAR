@@ -159,12 +159,14 @@ LOG_PATH = setup_logging()
 import copy
 import subprocess
 import struct
+import platform
 from dataclasses import dataclass, field
 from typing import List, Dict, Callable, Optional, Tuple, Any
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import Destination, NameObject, TextStringObject
 
+import PySide6
 from PySide6.QtCore import (Qt, QThread, Signal, QSize, QPoint, QUrl, QRectF,
     QMarginsF, QByteArray, QStandardPaths, QResource, )
 from PySide6.QtGui import (
@@ -4817,15 +4819,17 @@ class CROARMainWindow(QMainWindow):
         menu.exec(pos)
 
     def _action_about(self):
-        QMessageBox.about(
-            self,
-            f"Acerca de CROAR",
-            f"<b>CROAR — {__appname__}</b><br>"
-            f"Versión: {__version__} ({__date__})<br>"
-            f"Autor: {__author__}<br><br>"
-            "Herramienta para estructurar, organizar y compilar proyectos "
-            "de arquitectura en PDF según el Código Técnico de la Edificación (CTE)."
-        )
+        # QMessageBox.about(
+        #     self,
+        #     f"Acerca de CROAR",
+        #     f"<b>CROAR — {__appname__}</b><br>"
+        #     f"Versión: {__version__} ({__date__})<br>"
+        #     f"Autor: {__author__}<br><br>"
+        #     "Herramienta para estructurar, organizar y compilar proyectos "
+        #     "de arquitectura en PDF según el Código Técnico de la Edificación (CTE)."
+        # )
+        dlg = AboutDialog(self)
+        dlg.exec()
 
     def _action_exit(self):
         self.close()
@@ -6299,6 +6303,151 @@ class CROARMainWindow(QMainWindow):
             return []
         return self.user_config.get_recent_files()
 
+# ==============================================================================
+# 6'. DIÁLOGO ACERCA DE
+# ==============================================================================
+
+class AboutDialog(QDialog):
+    """
+    Diálogo ligero 'Acerca de CROAR' con información del entorno de ejecución
+    evaluada bajo demanda y botón para copiar los datos al portapapeles.
+    """
+
+    def __init__(self, main_window: "CROARMainWindow"):
+        super().__init__(main_window)
+        self.setWindowTitle("Acerca de CROAR")
+        self.setWindowIcon(QIconProvider.getMainWindowIcon())
+        self.resize(540, 410)
+
+        self._system_report = self._collect_system_info(main_window)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+
+        # Cabecera con icono y datos principales
+        header = QHBoxLayout()
+        header.setSpacing(14)
+
+        lbl_icon = QLabel()
+        lbl_icon.setPixmap(QIconProvider.getMainWindowIcon().pixmap(56, 56))
+        lbl_icon.setFixedSize(60, 60)
+        lbl_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        header.addWidget(lbl_icon)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
+
+        lbl_title = QLabel(f"CROAR — {__appname__}")
+        lbl_title.setStyleSheet("font-size: 16px; font-weight: 700; color: #f8fafc;")
+
+        lbl_meta = QLabel(f"Versión {__version__} ({__date__})  •  Autor: {__author__}")
+        lbl_meta.setStyleSheet("font-size: 12px; color: #94a3b8;")
+
+        lbl_desc = QLabel(
+            "Herramienta multiplataforma para estructurar, organizar y compilar "
+            "proyectos de arquitectura en PDF según el Código Técnico de la Edificación (CTE)."
+        )
+        lbl_desc.setWordWrap(True)
+        lbl_desc.setStyleSheet("font-size: 12px; color: #cbd5e1; margin-top: 4px;")
+
+        title_col.addWidget(lbl_title)
+        title_col.addWidget(lbl_meta)
+        title_col.addWidget(lbl_desc)
+        header.addLayout(title_col, stretch=1)
+        layout.addLayout(header)
+
+        # Bloque de información del sistema (solo lectura, seleccionable)
+        lbl_sys = QLabel("Información del sistema y entorno:")
+        lbl_sys.setStyleSheet("font-size: 11px; font-weight: 700; color: #94a3b8; text-transform: uppercase;")
+        layout.addWidget(lbl_sys)
+
+        self.txt_sys_info = QTextEdit()
+        self.txt_sys_info.setReadOnly(True)
+        self.txt_sys_info.setPlainText(self._system_report)
+        self.txt_sys_info.setStyleSheet("""
+            QTextEdit {
+                background-color: #14161b;
+                color: #cbd5e1;
+                border: 1px solid #353b48;
+                border-radius: 6px;
+                padding: 8px;
+                font-family: "Consolas", "DejaVu Sans Mono", monospace;
+                font-size: 11.5px;
+            }
+        """)
+        layout.addWidget(self.txt_sys_info, stretch=1)
+
+        # Fila inferior: Copiar al portapapeles + Cerrar
+        footer = QHBoxLayout()
+
+        self.btn_copy = QPushButton("📋 Copiar información del sistema")
+        self.btn_copy.clicked.connect(self._copy_to_clipboard)
+        footer.addWidget(self.btn_copy)
+
+        self.lbl_copied = QLabel("")
+        self.lbl_copied.setStyleSheet("color: #6ee7b7; font-size: 12px; font-weight: 600;")
+        footer.addWidget(self.lbl_copied)
+
+        footer.addStretch(1)
+
+        btn_close = QPushButton("Cerrar")
+        btn_close.setObjectName("PrimaryBtn")
+        btn_close.clicked.connect(self.accept)
+        footer.addWidget(btn_close)
+
+        layout.addLayout(footer)
+
+    @staticmethod
+    def _get_package_version(dist_name: str, module_obj: Any = None) -> str:
+        """
+        Obtiene la versión de un paquete sin depender de nombres globales ni
+        fallar en ejecutables empaquetados con PyInstaller.
+        """
+        if module_obj is not None:
+            ver = getattr(module_obj, "__version__", None)
+            if ver:
+                return str(ver)
+        try:
+            from importlib.metadata import version as pkg_version
+            return str(pkg_version(dist_name))
+        except Exception:
+            return "N/D"
+
+    @classmethod
+    def _collect_system_info(cls, win: "CROARMainWindow") -> str:
+        is_frozen = getattr(sys, "frozen", False)
+        exec_mode = "Ejecutable empaquetado (PyInstaller)" if is_frozen else "Script Python directo"
+        cfg_dir = str(win.user_config.config_dir) if hasattr(win, "user_config") else "No disponible"
+        log_state = "Activo" if getattr(win, "logging_enabled", not LOGGER.disabled) else "Desactivado"
+        log_file = str(getattr(win, "log_path", "No disponible"))
+        proj_json = (
+            str(win.config.config_file_path)
+            if getattr(win.config, "config_file_path", None)
+            else "Proyecto sin guardar en disco"
+        )
+
+        pyside_ver = cls._get_package_version("PySide6", globals().get("PySide6"))
+        pypdf_ver = cls._get_package_version("pypdf", globals().get("pypdf"))
+
+        lines = [
+            f"Aplicación       : CROAR v{__version__} ({__date__})",
+            f"Sistema operativo: {platform.system()} {platform.release()} ({platform.machine()})",
+            f"Python           : {platform.python_version()} ({platform.python_implementation()})",
+            f"Modo ejecución   : {exec_mode}",
+            f"PySide6 / Qt     : {pyside_ver}",
+            f"pypdf            : {pypdf_ver}",
+            f"Carpeta config.  : {cfg_dir}",
+            f"Log ({log_state:10s}) : {log_file}",
+            f"Proyecto activo  : {proj_json}",
+        ]
+        return "\n".join(lines)
+
+    def _copy_to_clipboard(self) -> None:
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(self._system_report)
+            self.lbl_copied.setText("✓ Copiado")
 
 # ==============================================================================
 # 7. PUNTO DE ENTRADA SEGURO (CON MANEJO GLOBAL DE EXCEPCIONES)
