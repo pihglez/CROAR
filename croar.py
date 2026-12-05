@@ -166,10 +166,10 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import Destination, NameObject, TextStringObject
 
 from PySide6.QtCore import (Qt, QThread, Signal, QSize, QPoint, QUrl, QRectF,
-    QMarginsF, QByteArray, QStandardPaths, QResource)
+    QMarginsF, QByteArray, QStandardPaths, QResource, )
 from PySide6.QtGui import (
     QAction, QKeySequence, QDesktopServices, QIcon, QPixmap,
-    QPainter, QPen, QColor, QPainterPath, QPdfWriter, QPageSize, QPageLayout, QFont
+    QPainter, QPen, QColor, QPainterPath, QPdfWriter, QPageSize, QPageLayout, QFont,
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
@@ -178,7 +178,7 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QLineEdit, QFileDialog, QMessageBox, QMenu,
     QInputDialog, QProgressBar, QFrame, QCheckBox, QToolBar, QStatusBar,
     QAbstractItemView, QDialog, QSpinBox, QTextEdit, QFormLayout, QDialogButtonBox,
-    QTabBar, QComboBox
+    QTabBar, QComboBox, QToolButton,
 )
 
 
@@ -2203,12 +2203,13 @@ class UserConfigManager:
             "interfaz": {
                 "tema": "sistema",
                 "mostrar_barra_estado": True,
+                "mostrar_barra_principal": True,  # TODO: cambiar en producción
             },
             "comportamiento": {
                 "permitir_capitulos_no_cte": True,
                 "traer_estructura_al_crear_fase": False,
                 "confirmar_eliminar_capitulo": True,
-                "activar_log": True,
+                "activar_log": True,  # TODO: cambiar en producción
             },
             "compilacion": {
                 "marcadores_seccion": True,
@@ -3505,23 +3506,29 @@ class QIconProvider:
 </svg>
     """
 
+    HAMBURGER_MENU_SVG = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <path fill="none" stroke="{color}" stroke-width="2.2" stroke-linecap="round" d="M4 6.5h16M4 12h16M4 17.5h16"/>
+</svg>
+    """
 
     @staticmethod
-    def _svg_to_icon(svg_content: str) -> QIcon:
+    def _svg_to_icon(svg_content: str, size: int = 256) -> QIcon:
         """
-        Convierte una cadena SVG en un QIcon.
+        Convierte una cadena SVG en un QIcon en memoria.
         """
         renderer = QSvgRenderer(
-            QByteArray(svg_content.encode("utf-8"))
+            QByteArray(svg_content.strip().encode("utf-8"))
         )
 
         if not renderer.isValid():
             raise ValueError("El contenido SVG no es válido.")
 
-        pixmap = QPixmap(256, 256)
+        pixmap = QPixmap(size, size)
         pixmap.fill(Qt.GlobalColor.transparent)
 
         painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         renderer.render(painter)
         painter.end()
 
@@ -3532,7 +3539,15 @@ class QIconProvider:
         """
         Devuelve el icono de la ventana principal.
         """
-        return cls._svg_to_icon(cls.MAIN_WINDOW_ICON)
+        return cls._svg_to_icon(cls.MAIN_WINDOW_ICON, size=256)
+
+    @classmethod
+    def get_hamburger_icon(cls, size: int = 18, color_hex: str = "#e2e8f0") -> QIcon:
+        """
+        Genera el icono SVG del menú hamburguesa con el color indicado en tiempo de ejecución.
+        """
+        svg_colored = cls.HAMBURGER_MENU_SVG.format(color=color_hex)
+        return cls._svg_to_icon(svg_colored, size=size)
 
 
 DARK_DASHBOARD_QSS = """
@@ -3997,6 +4012,10 @@ class CROARMainWindow(QMainWindow):
         root_layout.setContentsMargins(14, 10, 14, 10)
         root_layout.setSpacing(10)
 
+        tab_row = QHBoxLayout()
+        tab_row.setContentsMargins(0, 0, 0, 0)
+        tab_row.setSpacing(8)
+
         self.phase_tab_bar = PhaseTabBar()
         self.phase_tab_bar.setMovable(True)
         self.phase_tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -4007,7 +4026,41 @@ class CROARMainWindow(QMainWindow):
         self.phase_tab_bar.tabBarDoubleClicked.connect(self._on_phase_tab_double_clicked)
         if hasattr(self.phase_tab_bar, "tabMoved"):
             self.phase_tab_bar.tabMoved.connect(self._on_phase_tab_moved)
-        root_layout.addWidget(self.phase_tab_bar)
+
+        self.btn_hamburger = QToolButton()
+        self.btn_hamburger.setObjectName("HamburgerMenuBtn")
+        self.btn_hamburger.setIcon(QIconProvider.get_hamburger_icon(18, "#e2e8f0"))
+        self.btn_hamburger.setIconSize(QSize(18, 18))
+        self.btn_hamburger.setFixedSize(34, 32)
+        self.btn_hamburger.setToolTip("Menú principal")
+        self.btn_hamburger.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_hamburger.setStyleSheet("""
+            QToolButton#HamburgerMenuBtn {
+                background-color: #222630;
+                color: #e2e8f0;
+                border: 1px solid #353b48;
+                border-radius: 6px;
+                padding: 4px;
+            }
+            QToolButton#HamburgerMenuBtn:hover {
+                background-color: #2c313d;
+                border-color: #4f8ff7;
+            }
+            QToolButton#HamburgerMenuBtn:pressed {
+                background-color: #2563eb;
+                border-color: #60a5fa;
+            }
+            QToolButton#HamburgerMenuBtn::menu-indicator {
+                image: none;
+                width: 0px;
+            }
+        """)
+        self.btn_hamburger.clicked.connect(self._show_hamburger_menu)
+
+        tab_row.addWidget(self.phase_tab_bar)
+        tab_row.addStretch(1)
+        tab_row.addWidget(self.btn_hamburger)
+        root_layout.addLayout(tab_row)
 
         kpi_layout = QHBoxLayout()
         kpi_layout.setSpacing(12)
@@ -4129,6 +4182,8 @@ class CROARMainWindow(QMainWindow):
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage(f"Listo. Log en: {self.log_path.name}")
+
+        self._apply_saved_toolbar_visibility()
 
     # --- Gestión de pestañas de fase ---
 
@@ -4662,21 +4717,37 @@ class CROARMainWindow(QMainWindow):
 
     def _is_main_toolbar_visible(self) -> bool:
         tb = self._get_main_toolbar()
-        return bool(tb and tb.isVisible())
+        if tb is not None:
+            return bool(tb.isVisible())
+        return bool(getattr(self, "_show_main_toolbar_pref", False))
 
     def _on_toggle_main_toolbar(self, checked: bool) -> None:
-        tb = self._get_main_toolbar()
-        if tb is None:
-            return
         visible = bool(checked)
-        tb.setVisible(visible)
-        self._save_user_app_config_values(mostrar_barra_estado=self.status_bar.isVisible())
-        estado = "visible" if visible else "oculta"
-        self.status_bar.showMessage(f"Barra principal {estado}.")
+        self._show_main_toolbar_pref = visible
+        tb = self._get_main_toolbar()
+        if tb is not None:
+            tb.blockSignals(True)
+            tb.setVisible(visible)
+            tb.blockSignals(False)
+        sb = getattr(self, "status_bar", None)
+        self._save_user_app_config_values(
+            mostrar_barra_estado=sb.isVisible() if sb is not None else True,
+            mostrar_barra_principal=visible,
+        )
+        if sb is not None:
+            estado = "visible" if visible else "oculta"
+            sb.showMessage(f"Barra principal {estado}.")
 
     def _on_toolbar_visibility_changed(self, visible: bool) -> None:
-        estado = "visible" if visible else "oculta"
-        self.status_bar.showMessage(f"Barra principal {estado}.")
+        self._show_main_toolbar_pref = bool(visible)
+        sb = getattr(self, "status_bar", None)
+        self._save_user_app_config_values(
+            mostrar_barra_estado=sb.isVisible() if sb is not None else True,
+            mostrar_barra_principal=bool(visible),
+        )
+        if sb is not None:
+            estado = "visible" if visible else "oculta"
+            sb.showMessage(f"Barra principal {estado}.")
 
     def _on_toggle_section_covers(self, checked: bool):
         self.config.add_section_covers = checked
@@ -4707,34 +4778,57 @@ class CROARMainWindow(QMainWindow):
         self.main_toolbar = tb
         self.addToolBar(tb)
 
-        act_new = QAction("Nuevo Proyecto", self)
-        act_new.setShortcut(QKeySequence.StandardKey.New)
-        act_new.triggered.connect(self._action_new_project)
+        for entry in self._build_shared_menu_actions(self):
+            if entry == "separator":
+                tb.addSeparator()
+            else:
+                tb.addAction(entry)
 
-        self.act_open_json = QAction("Cargar Proyecto...", self)
-        self.act_open_json.setShortcut(QKeySequence.StandardKey.Open)
-        self.act_open_json.triggered.connect(self._action_load_json)
+        # Por defecto oculta en la primera ejecución hasta aplicar la configuración persistida
+        tb.setVisible(False)
 
-        act_save = QAction("Guardar Proyecto", self)
-        act_save.setShortcut(QKeySequence.StandardKey.Save)
-        act_save.triggered.connect(self._action_save_json)
+    def _show_hamburger_menu(self):
+        menu = QMenu(self)
 
-        act_save_as = QAction("Guardar Proyecto como...", self)
-        act_save_as.triggered.connect(self._action_save_json_as)
+        for entry in self._build_shared_menu_actions(menu):
+            if entry == "separator":
+                menu.addSeparator()
+            elif getattr(self, "act_open_json", None) is not None and entry is self.act_open_json:
+                load_submenu = menu.addMenu("Cargar proyecto...")
+                self._populate_load_json_menu(load_submenu)
+            else:
+                menu.addAction(entry)
 
-        act_rename_proj = QAction("Nombre de Proyecto", self)
-        act_rename_proj.triggered.connect(self._action_rename_project)
+        menu.addSeparator()
 
-        act_verify = QAction("Verificar Archivos", self)
-        act_verify.triggered.connect(self._action_verify_all_files)
+        act_about = QAction("Acerca de...", menu)
+        act_about.triggered.connect(self._action_about)
+        menu.addAction(act_about)
 
-        tb.addAction(act_new)
-        tb.addAction(self.act_open_json)
-        tb.addAction(act_save)
-        tb.addAction(act_save_as)
-        tb.addSeparator()
-        tb.addAction(act_rename_proj)
-        tb.addAction(act_verify)
+        act_exit = QAction("Salir", menu)
+        act_exit.triggered.connect(self._action_exit)
+        menu.addAction(act_exit)
+
+        btn_bottom_right = self.btn_hamburger.mapToGlobal(
+            QPoint(self.btn_hamburger.width(), self.btn_hamburger.height())
+        )
+        menu_width = menu.sizeHint().width()
+        pos = QPoint(btn_bottom_right.x() - menu_width, btn_bottom_right.y())
+        menu.exec(pos)
+
+    def _action_about(self):
+        QMessageBox.about(
+            self,
+            f"Acerca de CROAR",
+            f"<b>CROAR — {__appname__}</b><br>"
+            f"Versión: {__version__} ({__date__})<br>"
+            f"Autor: {__author__}<br><br>"
+            "Herramienta para estructurar, organizar y compilar proyectos "
+            "de arquitectura en PDF según el Código Técnico de la Edificación (CTE)."
+        )
+
+    def _action_exit(self):
+        self.close()
 
     def _make_kpi_card(self, title: str, initial_val: str) -> QFrame:
         card = QFrame()
@@ -4770,6 +4864,7 @@ class CROARMainWindow(QMainWindow):
         self._apply_ordered_phases_from_config()
         self.phase_tab_bar.rebuild_tabs(self.config.phases, self.config.active_phase_key)
         self._keep_plus_tab_last()
+        self._apply_saved_toolbar_visibility()
         self._refresh_structure_header()
         self._refresh_tree()
         self._refresh_stack()
@@ -5561,6 +5656,34 @@ class CROARMainWindow(QMainWindow):
             self.config.project_name = name.strip()
             self._refresh_kpis()
 
+    def _populate_load_json_menu(self, target_menu: QMenu) -> None:
+        """
+        Rellena `target_menu` con la acción 'Abrir...' y los proyectos recientes
+        (hasta 10) para reutilizarlo tanto en el botón de la barra como en el
+        submenú del menú hamburguesa.
+        """
+        if hasattr(self, "user_config") and self.user_config is not None:
+            self.user_config.ensure_initialized()
+
+        target_menu.clear()
+
+        act_open_dialog = target_menu.addAction("Abrir...")
+        act_open_dialog.triggered.connect(self._open_json_file_dialog)
+
+        recents: List[str] = []
+        if hasattr(self, "user_config") and self.user_config is not None:
+            recents = self.user_config.get_recent_files()[:10]
+
+        if recents:
+            target_menu.addSeparator()
+            for raw_path in recents:
+                file_name = Path(raw_path).name or raw_path
+                act_recent = target_menu.addAction(file_name)
+                act_recent.setToolTip(raw_path)
+                act_recent.triggered.connect(
+                    lambda checked=False, p=raw_path: self._handle_recent_json_clicked(p)
+                )
+
     def _persist_visual_and_compile_state_to_json(self, json_path: Path) -> None:
         """Persiste en el JSON la organización visual, historial de compilación y opciones de fase."""
         if not json_path.is_file():
@@ -5755,43 +5878,32 @@ class CROARMainWindow(QMainWindow):
             self._set_current_section(fallback_sec, active_phase)
 
     def _action_load_json(self):
-        self._show_load_json_menu()
+        """Abre el menú de 'Cargar proyecto...' bajo el botón de la barra si está visible."""
+        tb = self._get_main_toolbar()
+        if tb is not None and tb.isVisible():
+            self._show_load_json_menu()
+        else:
+            self._open_json_file_dialog()
 
     def _show_load_json_menu(self) -> None:
-        """Despliega el menú bajo el botón 'Cargar JSON...' con 'Abrir...' y hasta 10 recientes."""
-        if hasattr(self, "user_config") and self.user_config is not None:
-            self.user_config.ensure_initialized()
+        """
+        Despliega el menú bajo el botón 'Cargar Proyecto...' de la barra principal
+        únicamente cuando la barra principal está visible.
+        """
+        tb = self._get_main_toolbar()
+        if tb is None or not tb.isVisible():
+            return
 
         menu = QMenu(self)
-
-        act_open_dialog = menu.addAction("Abrir...")
-        act_open_dialog.triggered.connect(self._open_json_file_dialog)
-
-        recents: List[str] = []
-        if hasattr(self, "user_config") and self.user_config is not None:
-            recents = self.user_config.get_recent_files()[:10]
-
-        if recents:
-            menu.addSeparator()
-            for raw_path in recents:
-                file_name = Path(raw_path).name or raw_path
-                act_recent = menu.addAction(file_name)
-                act_recent.setToolTip(raw_path)
-                act_recent.triggered.connect(
-                    lambda checked=False, p=raw_path: self._handle_recent_json_clicked(p)
-                )
+        self._populate_load_json_menu(menu)
 
         btn_widget = None
-        if hasattr(self, "main_toolbar") and isinstance(self.main_toolbar, QToolBar):
-            if hasattr(self, "act_open_json"):
-                btn_widget = self.main_toolbar.widgetForAction(self.act_open_json)
+        if hasattr(self, "act_open_json"):
+            btn_widget = tb.widgetForAction(self.act_open_json)
 
-        if btn_widget is not None:
+        if btn_widget is not None and btn_widget.isVisible():
             pos = btn_widget.mapToGlobal(QPoint(0, btn_widget.height()))
-        else:
-            pos = self.mapToGlobal(QPoint(20, 40))
-
-        menu.exec(pos)
+            menu.exec(pos)
 
     def _open_json_file_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -5833,6 +5945,51 @@ class CROARMainWindow(QMainWindow):
                 if items:
                     return True
         return False
+
+    def _apply_saved_toolbar_visibility(self) -> None:
+        tb = self._get_main_toolbar()
+        visible = bool(getattr(self, "_show_main_toolbar_pref", False))
+        if tb is not None:
+            tb.blockSignals(True)
+            tb.setVisible(visible)
+            tb.blockSignals(False)
+
+    def _build_shared_menu_actions(self, parent: QWidget) -> List[Any]:
+        """
+        Devuelve la lista ordenada de QAction y separadores compartidos entre
+        la barra principal y el menú hamburguesa.
+        """
+        act_new = QAction("Nuevo Proyecto", parent)
+        act_new.setShortcut(QKeySequence.StandardKey.New)
+        act_new.triggered.connect(self._action_new_project)
+
+        open_action = QAction("Cargar Proyecto...", parent)
+        open_action.setShortcut(QKeySequence.StandardKey.Open)
+        open_action.triggered.connect(self._action_load_json)
+        self.act_open_json = open_action
+
+        act_save = QAction("Guardar Proyecto", parent)
+        act_save.setShortcut(QKeySequence.StandardKey.Save)
+        act_save.triggered.connect(self._action_save_json)
+
+        act_save_as = QAction("Guardar Proyecto como...", parent)
+        act_save_as.triggered.connect(self._action_save_json_as)
+
+        act_rename_proj = QAction("Nombre de Proyecto", parent)
+        act_rename_proj.triggered.connect(self._action_rename_project)
+
+        act_verify = QAction("Verificar Archivos", parent)
+        act_verify.triggered.connect(self._action_verify_all_files)
+
+        return [
+            act_new,
+            open_action,
+            act_save,
+            act_save_as,
+            "separator",
+            act_rename_proj,
+            act_verify,
+        ]
 
     def _confirm_load_or_merge_json(self, json_file: Path) -> Optional[str]:
         """Pregunta si sustituir el proyecto actual o fusionar el JSON con él."""
@@ -6088,9 +6245,8 @@ class CROARMainWindow(QMainWindow):
             self.lbl_structure_header.setText(f"ESTRUCTURA DOCUMENTAL ({mode})")
 
     def _apply_user_app_config(self) -> None:
-        self.logging_enabled = True
+        self._show_main_toolbar_pref = False
         if not hasattr(self, "user_config") or self.user_config is None:
-            self._set_logging_enabled_runtime(True)
             return
         app_cfg = self.user_config.load_app_config()
         comp = app_cfg.get("comportamiento", {})
@@ -6099,16 +6255,16 @@ class CROARMainWindow(QMainWindow):
                 self.config.allow_non_cte_chapters = bool(comp["permitir_capitulos_no_cte"])
             if "traer_estructura_al_crear_fase" in comp:
                 self.config.copy_structure_on_new_phase = bool(comp["traer_estructura_al_crear_fase"])
-            self._set_logging_enabled_runtime(bool(comp.get("activar_log", True)))
-        else:
-            self._set_logging_enabled_runtime(True)
+        ui = app_cfg.get("interfaz", {})
+        if isinstance(ui, dict):
+            self._show_main_toolbar_pref = bool(ui.get("mostrar_barra_principal", False))
 
     def _save_user_app_config_values(
         self,
         permitir_capitulos_no_cte: Optional[bool] = None,
         traer_estructura_al_crear_fase: Optional[bool] = None,
         mostrar_barra_estado: Optional[bool] = None,
-        activar_log: Optional[bool] = None,
+        mostrar_barra_principal: Optional[bool] = None,
     ) -> None:
         if not hasattr(self, "user_config") or self.user_config is None:
             return
@@ -6119,10 +6275,10 @@ class CROARMainWindow(QMainWindow):
             comp["permitir_capitulos_no_cte"] = bool(permitir_capitulos_no_cte)
         if traer_estructura_al_crear_fase is not None:
             comp["traer_estructura_al_crear_fase"] = bool(traer_estructura_al_crear_fase)
-        if activar_log is not None:
-            comp["activar_log"] = bool(activar_log)
         if mostrar_barra_estado is not None:
             ui["mostrar_barra_estado"] = bool(mostrar_barra_estado)
+        if mostrar_barra_principal is not None:
+            ui["mostrar_barra_principal"] = bool(mostrar_barra_principal)
         self.user_config.save_app_config(data)
 
     def _action_open_config_folder(self) -> None:
