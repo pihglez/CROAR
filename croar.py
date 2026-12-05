@@ -62,22 +62,28 @@ def get_log_file_path() -> Path:
         return fallback
 
 
-def _resolve_startup_config_dir() -> Path:
+def resolve_user_config_dir(app_dir_name: str = "CROAR") -> Path:
     """
-    Resuelve la carpeta de configuración 'CROAR' en el arranque temprano,
-    antes de instanciar QApplication, usando la misma lógica multiplataforma
-    que UserConfigManager.
+    Devuelve siempre la carpeta de configuración de usuario:
+    - Windows: %APPDATA%\\<app_dir_name> (AppData\\Roaming\\CROAR)
+    - macOS:   ~/Library/Application Support/<app_dir_name>
+    - Linux:   $XDG_CONFIG_HOME/<app_dir_name> o ~/.config/<app_dir_name>
     """
-    app_dir_name = "CROAR"
+    clean_name = (app_dir_name or "CROAR").strip() or "CROAR"
     if sys.platform.startswith("win"):
         appdata = os.environ.get("APPDATA")
-        root = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+        base_root = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
     elif sys.platform == "darwin":
-        root = Path.home() / "Library" / "Application Support"
+        base_root = Path.home() / "Library" / "Application Support"
     else:
         xdg = os.environ.get("XDG_CONFIG_HOME")
-        root = Path(xdg) if xdg else (Path.home() / ".config")
-    return root / app_dir_name
+        base_root = Path(xdg) if xdg else (Path.home() / ".config")
+    return base_root / clean_name
+
+
+def _resolve_startup_config_dir() -> Path:
+    """Resuelve la carpeta de configuración en el arranque temprano."""
+    return resolve_user_config_dir("CROAR")
 
 
 def read_startup_log_enabled() -> bool:
@@ -2189,25 +2195,7 @@ class UserConfigManager:
         self.metadata_path = self.config_dir / self.METADATA_FILENAME
 
     def _resolve_config_dir(self) -> Path:
-        base_str = QStandardPaths.writableLocation(
-            QStandardPaths.StandardLocation.AppConfigLocation
-        )
-        if base_str:
-            base_path = Path(base_str)
-            # QStandardPaths suele terminar ya en el nombre de la aplicación
-            if base_path.name.lower() == self.app_dir_name.lower():
-                return base_path
-            return base_path / self.app_dir_name
-
-        if sys.platform.startswith("win"):
-            appdata = os.environ.get("APPDATA")
-            root = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
-        elif sys.platform == "darwin":
-            root = Path.home() / "Library" / "Application Support"
-        else:
-            xdg = os.environ.get("XDG_CONFIG_HOME")
-            root = Path(xdg) if xdg else (Path.home() / ".config")
-        return root / self.app_dir_name
+        return resolve_user_config_dir(self.app_dir_name)
 
     def default_app_config(self) -> Dict[str, Any]:
         return {
