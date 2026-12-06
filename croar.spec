@@ -6,11 +6,15 @@
 #     collect_all('PySide6')
 # )
 
+from PyInstaller.utils.hooks import copy_metadata
+
 a = Analysis(
     ['croar.py'],
     pathex=['.'],
     binaries=[],
-    datas=[],
+    datas=[
+        *copy_metadata('pypdf'),
+    ],
     hiddenimports=[
         'pypdf',
     ],

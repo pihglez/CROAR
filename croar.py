@@ -21,8 +21,8 @@ Compilación PyInstaller:
 
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G."
-__version__="0.2.5"
-__date__   ="1/dic/2026"
+__version__="0.2.6"
+__date__   ="6/dic/2026"
 
 
 import io
@@ -3480,6 +3480,56 @@ class PreviewDialog(QDialog):
 # 5. VENTANA PRINCIPAL DASHBOARD (CROARMainWindow)
 # ==============================================================================
 
+class ClickableProjectLabel(QLabel):
+    """
+    Etiqueta interactiva con aspecto de hipervínculo al pasar el ratón por encima
+    y emisión de señal `clicked` al pulsar con el botón izquierdo.
+    """
+    clicked = Signal()
+
+    _NORMAL_STYLE = (
+        "color: #f8fafc; font-size: 18px; font-weight: 700; "
+        "text-decoration: none; background: transparent;"
+    )
+    _HOVER_STYLE = (
+        "color: #60a5fa; font-size: 18px; font-weight: 700; "
+        "text-decoration: underline; background: transparent;"
+    )
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self._is_hovered = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+        self.setToolTip("Haz clic para cambiar o redefinir el nombre del proyecto")
+        self.setStyleSheet(self._NORMAL_STYLE)
+
+    def enterEvent(self, event):
+        self._is_hovered = True
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(self._HOVER_STYLE)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._is_hovered = False
+        self.unsetCursor()
+        self.setStyleSheet(self._NORMAL_STYLE)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class QIconProvider:
     """
     Proveedor de iconos SVG para la aplicación.
@@ -4067,7 +4117,10 @@ class CROARMainWindow(QMainWindow):
         kpi_layout = QHBoxLayout()
         kpi_layout.setSpacing(12)
 
-        self.kpi_project = self._make_kpi_card("PROYECTO CTE", self.config.project_name)
+        self.kpi_project = self._make_kpi_card("PROYECTO", self.config.project_name, clickable_value=True)
+        if hasattr(self.kpi_project.value_label, "clicked"):
+            self.kpi_project.value_label.clicked.connect(self._action_rename_project)
+
         self.kpi_sections = self._make_kpi_card("CAPÍTULOS / SECCIONES", str(len(self.config.get_main_sections())))
         self.kpi_files = self._make_kpi_card("ACTIVOS / EXCLUIDOS", "0 / 0")
         self.kpi_pages = self._make_kpi_card("PÁGINAS A COMPILAR", "0")
@@ -4834,7 +4887,7 @@ class CROARMainWindow(QMainWindow):
     def _action_exit(self):
         self.close()
 
-    def _make_kpi_card(self, title: str, initial_val: str) -> QFrame:
+    def _make_kpi_card(self, title: str, initial_val: str, clickable_value: bool = False) -> QFrame:
         card = QFrame()
         card.setObjectName("KpiCard")
         lay = QVBoxLayout(card)
@@ -4843,8 +4896,12 @@ class CROARMainWindow(QMainWindow):
 
         lbl_t = QLabel(title)
         lbl_t.setObjectName("KpiTitle")
-        lbl_v = QLabel(initial_val)
-        lbl_v.setObjectName("KpiValue")
+        if clickable_value:
+            lbl_v = ClickableProjectLabel(initial_val, card)
+            lbl_v.setObjectName("KpiValue")
+        else:
+            lbl_v = QLabel(initial_val, card)
+            lbl_v.setObjectName("KpiValue")
         card.value_label = lbl_v
 
         lay.addWidget(lbl_t)
@@ -5659,6 +5716,7 @@ class CROARMainWindow(QMainWindow):
         if ok and name.strip():
             self.config.project_name = name.strip()
             self._refresh_kpis()
+            self.status_bar.showMessage(f"Nombre del proyecto actualizado a '{self.config.project_name}'.")
 
     def _populate_load_json_menu(self, target_menu: QMenu) -> None:
         """
