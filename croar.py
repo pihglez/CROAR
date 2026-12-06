@@ -20,8 +20,8 @@ Compilación PyInstaller:
 #-------------------------------------------------------------------------------
 
 __appname__="Compilador de pROyectos de ARquitectura"
-__author__ ="Pedro I. Hernández G."
-__version__="0.2.6"
+__author__ ="Pedro I. Hernández G. — Arquitecto"
+__version__="0.5.0"
 __date__   ="6/dic/2026"
 
 
@@ -669,6 +669,7 @@ class ProjectConfig:
         self.last_compilation_date: str = ""
         self.phase_tab_order: List[str] = []
         self.active_chapter_key: Optional[str] = None
+        self.is_dirty: bool = False
         self.reset_to_default()
 
     def _init_behavior_flags(self) -> None:
@@ -853,6 +854,7 @@ class ProjectConfig:
         self.active_chapter_key = None
         self.compilation_count = 0
         self.last_compilation_date = ""
+        self.mark_clean()
         self._init_behavior_flags()
 
     def _build_phase_instance(self, phase_key: str, phase_title: Optional[str] = None) -> PhaseCompilation:
@@ -917,6 +919,7 @@ class ProjectConfig:
         new_phase = self._build_phase_instance(candidate, phase_title)
         self.phases.append(new_phase)
         self.active_phase_key = new_phase.phase_key
+        self.mark_dirty()
         return new_phase
 
     def remove_phase(self, phase_key: str) -> bool:
@@ -928,6 +931,7 @@ class ProjectConfig:
                 if self.active_phase_key == phase_key:
                     new_idx = min(idx, len(self.phases) - 1)
                     self.active_phase_key = self.phases[new_idx].phase_key
+                self.mark_dirty()
                 return True
         return False
 
@@ -1047,6 +1051,7 @@ class ProjectConfig:
         docs[key] = []
         docs[self.ATTACHMENTS_SECTION] = adj_items
         self._sync_phase_chapters_and_mark_non_cte(target_phase)
+        self.mark_dirty()
         return True
 
     def rename_section(self, old_name: str, new_name: str, phase: Optional[PhaseCompilation] = None) -> bool:
@@ -1069,6 +1074,7 @@ class ProjectConfig:
         target_phase.documentos = new_dict
         self._normalize_order(target_phase)
         self._sync_phase_chapters_and_mark_non_cte(target_phase)
+        self.mark_dirty()
         return True
 
     def is_protected_section(self, section_name: str, phase_key: Optional[str] = None) -> bool:
@@ -1109,6 +1115,7 @@ class ProjectConfig:
             if clean_sec in predef_keys or not self.is_phase_structure_cte(target_phase):
                 target_phase.is_custom = True
 
+            self.mark_dirty()
             return True
         return False
 
@@ -1128,6 +1135,7 @@ class ProjectConfig:
         main.insert(new_idx, section_name)
         self._rebuild_with_main_order(main, target_phase)
         self._sync_phase_chapters_and_mark_non_cte(target_phase)
+        self.mark_dirty()
         return True
 
     def move_section_to_index(
@@ -1150,6 +1158,7 @@ class ProjectConfig:
         main.insert(target_main_idx, section_name)
         self._rebuild_with_main_order(main, target_phase)
         self._sync_phase_chapters_and_mark_non_cte(target_phase)
+        self.mark_dirty()
         return True
 
     def compute_natural_target_sections(self, phase_key: Optional[str] = None) -> List[str]:
@@ -1269,6 +1278,7 @@ class ProjectConfig:
         new_docs[self.ATTACHMENTS_SECTION] = adj_items
         target_phase.documentos = new_docs
         self._normalize_order(target_phase)
+        self.mark_dirty()
 
     def _rebuild_with_main_order(
         self,
@@ -1322,6 +1332,7 @@ class ProjectConfig:
         if section == self.ATTACHMENTS_SECTION:
             self.sort_attachments()
         self._normalize_order()
+        self.mark_dirty()
         return item
 
     def duplicate_document(self, section: str, index: int) -> Optional[DocumentItem]:
@@ -1332,6 +1343,7 @@ class ProjectConfig:
             cloned = copy.deepcopy(original)
             cloned.bookmark_title = f"{original.bookmark_title} (Copia)"
             self.documentos[section].insert(index + 1, cloned)
+            self.mark_dirty()
             return cloned
         return None
 
@@ -1348,6 +1360,7 @@ class ProjectConfig:
             self.documentos[src_section].pop(index)
             item.refresh_metadata()
             self.documentos[dst_section].append(item)
+            self.mark_dirty()
             if dst_section == self.ATTACHMENTS_SECTION:
                 self.sort_attachments()
             return True
@@ -1365,6 +1378,7 @@ class ProjectConfig:
             cloned = copy.deepcopy(original)
             cloned.refresh_metadata()
             self.documentos[dst_section].append(cloned)
+            self.mark_dirty()
             if dst_section == self.ATTACHMENTS_SECTION:
                 self.sort_attachments()
             return True
@@ -1378,6 +1392,7 @@ class ProjectConfig:
         if items and 0 <= old_index < len(items) and 0 <= new_index < len(items):
             item = items.pop(old_index)
             items.insert(new_index, item)
+            self.mark_dirty()
             return True
         return False
 
@@ -1395,6 +1410,7 @@ class ProjectConfig:
         target_item.file_path = str(Path(new_file_path))
         target_item.refresh_metadata()
 
+        self.mark_dirty()
         if section == self.ATTACHMENTS_SECTION:
             self.sort_attachments()
             try:
@@ -1409,6 +1425,7 @@ class ProjectConfig:
         items = self.documentos.get(section)
         if items and 0 <= index < len(items):
             items.pop(index)
+            self.mark_dirty()
             return True
         return False
 
@@ -1482,6 +1499,7 @@ class ProjectConfig:
         with target.open("w", encoding="utf-8") as f:
             json.dump(self.to_json_dict(), f, indent=4, ensure_ascii=False)
         self.config_file_path = target
+        self.mark_clean()
 
     def _parse_section_docs(
         self,
@@ -1836,6 +1854,7 @@ class ProjectConfig:
             self._normalize_order(phase)
 
         LOGGER.info("Configuración JSON aplicada (%d fase(s)).", len(self.phases))
+        self.mark_clean()
 
     def load_from_file(self, path: str) -> None:
         """Carga directa sin diálogo (útil si se invoca programáticamente)."""
@@ -1866,6 +1885,13 @@ class ProjectConfig:
                         total_pages += item.get_selected_page_count()
         return active_files, total_pages, errors, excluded_files
 
+    def mark_dirty(self) -> None:
+        """Marca el proyecto actual como modificado respecto al último guardado/carga."""
+        self.is_dirty = True
+
+    def mark_clean(self) -> None:
+        """Marca el proyecto actual como limpio (sin cambios pendientes de guardar)."""
+        self.is_dirty = False
 
 # ==============================================================================
 # 3. MOTOR DE COMPILACIÓN PDF EN SEGUNDO PLANO (pypdf + QThread)
@@ -4288,6 +4314,7 @@ class CROARMainWindow(QMainWindow):
 
     def _on_phase_tab_moved(self, _from_idx: int, _to_idx: int) -> None:
         self._sync_phase_order_from_tab_bar()
+        self.config.mark_dirty()
         self.status_bar.showMessage("Orden de pestañas de fase actualizado.")
 
     def _set_current_section(self, section_key: Optional[str], phase: Optional[PhaseCompilation] = None) -> str:
@@ -4505,6 +4532,7 @@ class CROARMainWindow(QMainWindow):
         if ok and new_title.strip():
             phase.phase_title = new_title.strip()
             self._refresh_all()
+            self.config.mark_dirty()
             self.status_bar.showMessage(f"Fase renombrada a '{phase.phase_title}'.")
 
     def _action_prompt_change_predefined_phase(self, phase: PhaseCompilation):
@@ -4576,6 +4604,7 @@ class CROARMainWindow(QMainWindow):
             self.current_section = plan.first_target_section
 
         self._refresh_all()
+        self.config.mark_dirty()
         self.status_bar.showMessage(f"Fase cambiada a '{phase.phase_title}'.")
 
     # --- Menú de configuración (botón engranaje) ---
@@ -4716,6 +4745,7 @@ class CROARMainWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
+        self.config.mark_dirty()
         new_phase_chapters, new_labels, converted_phases = dlg.get_result()
         self.config.phase_chapters = new_phase_chapters
         self.config.section_labels = new_labels
@@ -4757,12 +4787,15 @@ class CROARMainWindow(QMainWindow):
         self.status_bar.showMessage("Capítulos mínimos por fase actualizados.")
 
     def _on_toggle_section_bookmarks(self, checked: bool):
+        self.config.mark_dirty()
         self.config.add_section_cover_bookmarks = checked
 
     def _on_toggle_file_bookmarks(self, checked: bool):
+        self.config.mark_dirty()
         self.config.add_file_bookmarks = checked
 
     def _on_toggle_imported_bookmarks(self, checked: bool):
+        self.config.mark_dirty()
         self.config.add_imported_bookmarks = checked
 
     def _get_main_toolbar(self) -> Optional[QToolBar]:
@@ -4805,11 +4838,13 @@ class CROARMainWindow(QMainWindow):
             sb.showMessage(f"Barra principal {estado}.")
 
     def _on_toggle_section_covers(self, checked: bool):
+        self.config.mark_dirty()
         self.config.add_section_covers = checked
         estado = "activadas" if checked else "desactivadas"
         self.status_bar.showMessage(f"Portadas por capítulo CTE {estado}.")
 
     def _on_toggle_page_numbers(self, checked: bool):
+        self.config.mark_dirty()
         self.config.add_page_numbers = checked
         estado = "activada" if checked else "desactivada"
         self.status_bar.showMessage(f"Numeración de páginas {estado}.")
@@ -4823,6 +4858,7 @@ class CROARMainWindow(QMainWindow):
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.config.pdf_metadata = dlg.get_metadata()
+            self.config.mark_dirty()
             self.status_bar.showMessage("Metadatos del PDF actualizados.")
 
     def _create_toolbar(self):
@@ -5048,6 +5084,12 @@ class CROARMainWindow(QMainWindow):
 
         self.list_stack.refresh_selection_states()
 
+    def closeEvent(self, event):
+        if self._confirm_discard_unsaved_changes("Salir"):
+            event.accept()
+        else:
+            event.ignore()
+
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
@@ -5120,6 +5162,7 @@ class CROARMainWindow(QMainWindow):
                 if doc_item.exists and doc_item.total_pages > 0:
                     parse_page_ranges(new_range, doc_item.total_pages)
                 doc_item.page_range = new_range or "all"
+                self.config.mark_dirty()
                 self._refresh_all()
                 self.status_bar.showMessage(f"Rango actualizado a '{doc_item.page_range}'.")
             except ValueError as err:
@@ -5131,6 +5174,7 @@ class CROARMainWindow(QMainWindow):
         items = self.config.documentos.get(self.current_section, [])
         if 0 <= index < len(items):
             items[index].included = checked
+            self.config.mark_dirty()
             self._refresh_tree()
             self._refresh_stack()
             self._refresh_kpis()
@@ -5143,6 +5187,7 @@ class CROARMainWindow(QMainWindow):
         items = self.config.documentos.get(self.current_section, [])
         if 0 <= index < len(items):
             items[index].generate_bookmarks = checked
+            self.config.mark_dirty()
             self._refresh_stack()
             estado = "generará marcador propio" if checked else "NO generará marcador propio (hijos suben)"
             self.status_bar.showMessage(f"'{items[index].bookmark_title}': {estado}.")
@@ -5151,6 +5196,7 @@ class CROARMainWindow(QMainWindow):
         items = self.config.documentos.get(self.current_section, [])
         if 0 <= index < len(items):
             items[index].description = new_desc
+            self.config.mark_dirty()
             self._refresh_stack()
             self.status_bar.showMessage("Descripción actualizada.")
 
@@ -5534,6 +5580,7 @@ class CROARMainWindow(QMainWindow):
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.config.documentos[sec].clear()
+            self.config.mark_dirty()
             self._refresh_all()
 
     def _action_remove_section(self, sec: str):
@@ -5633,6 +5680,7 @@ class CROARMainWindow(QMainWindow):
             text=doc_item.page_range
         )
         if ok:
+            self.config.mark_dirty()
             self._on_doc_range_edited(row, new_range.strip())
 
     def _action_edit_bookmark_dialog(self, row: int):
@@ -5647,6 +5695,7 @@ class CROARMainWindow(QMainWindow):
         )
         if ok and new_bm.strip():
             doc_item.bookmark_title = new_bm.strip()
+            self.config.mark_dirty()
             self._refresh_stack()
 
     def _action_edit_description_dialog(self, row: int):
@@ -5668,6 +5717,7 @@ class CROARMainWindow(QMainWindow):
         if new_path:
             doc_item.file_path = str(Path(new_path))
             doc_item.refresh_metadata()
+            self.config.mark_dirty()
             self._refresh_all()
 
     def _action_preview_selected(self):
@@ -5698,12 +5748,16 @@ class CROARMainWindow(QMainWindow):
             )
 
     def _action_new_project(self):
+        if not self._confirm_discard_unsaved_changes("Nuevo proyecto"):
+            return
+
         reply = QMessageBox.question(
             self, "Nuevo Proyecto", "¿Reiniciar el proyecto y sus fases a los valores por defecto?"
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.config.reset_to_default()
             self._ensure_config_extensions()
+            self.config.mark_clean()
             secs = self.config.get_sections()
             self._set_current_section(secs[0] if secs else "memoria")
             self._refresh_all()
@@ -5715,6 +5769,7 @@ class CROARMainWindow(QMainWindow):
         )
         if ok and name.strip():
             self.config.project_name = name.strip()
+            self.config.mark_dirty()
             self._refresh_kpis()
             self.status_bar.showMessage(f"Nombre del proyecto actualizado a '{self.config.project_name}'.")
 
@@ -6095,6 +6150,7 @@ class CROARMainWindow(QMainWindow):
             if hasattr(self, "user_config") and self.user_config is not None:
                 self.user_config.add_recent_file(str(Path(path).resolve()))
 
+            self.config.mark_dirty()
             self._set_current_section(self.current_section)
             self._refresh_all()
             self.status_bar.showMessage(f"Configuración fusionada: {path}")
@@ -6105,6 +6161,9 @@ class CROARMainWindow(QMainWindow):
             )
 
     def _load_json_path(self, path: str):
+        if not self._confirm_discard_unsaved_changes("Cargar proyecto"):
+            return
+
         try:
             bundle = self.config.parse_json_bundle(path)
             active_loaded = next(
@@ -6152,6 +6211,7 @@ class CROARMainWindow(QMainWindow):
             if hasattr(self, "user_config") and self.user_config is not None:
                 self.user_config.add_recent_file(str(Path(path).resolve()))
 
+            self.config.mark_clean()
             preferred_cap = getattr(self.config, "active_chapter_key", None)
             self._set_current_section(preferred_cap)
             self._refresh_all()
@@ -6166,6 +6226,7 @@ class CROARMainWindow(QMainWindow):
                 target = Path(self.config.config_file_path)
                 self.config.save_to_file(str(target))
                 self._persist_visual_and_compile_state_to_json(target)
+                self.config.mark_clean()
                 if hasattr(self, "user_config") and self.user_config is not None:
                     self.user_config.add_recent_file(str(target.resolve()))
                 self.status_bar.showMessage(f"Guardado en {self.config.config_file_path}")
@@ -6185,6 +6246,7 @@ class CROARMainWindow(QMainWindow):
                 target = Path(path)
                 self.config.save_to_file(str(target))
                 self._persist_visual_and_compile_state_to_json(target)
+                self.config.mark_clean()
                 if hasattr(self, "user_config") and self.user_config is not None:
                     self.user_config.add_recent_file(str(target.resolve()))
                 self.status_bar.showMessage(f"Configuración guardada en {path}")
@@ -6263,6 +6325,7 @@ class CROARMainWindow(QMainWindow):
                 f"Compilaciones de fase: {active_phase.compilation_count}\n"
                 f"Última generación: {stamp}"
             )
+            self.config.mark_dirty()
         else:
             self.status_bar.showMessage(f"Error en la compilación. Revise {self.log_path.name}")
             QMessageBox.critical(
@@ -6360,6 +6423,44 @@ class CROARMainWindow(QMainWindow):
         if not hasattr(self, "user_config") or self.user_config is None:
             return []
         return self.user_config.get_recent_files()
+
+    def _confirm_discard_unsaved_changes(self, action_title: str = "Continuar") -> bool:
+        """
+        Si el proyecto actual tiene modificaciones sin guardar, pregunta al usuario
+        si desea guardarlo antes de continuar. Devuelve True si se puede proseguir,
+        o False si el usuario cancela o falla el guardado.
+        """
+        if not getattr(self.config, "is_dirty", False):
+            return True
+
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Icon.Warning)
+        msg.setWindowTitle("Cambios sin guardar")
+        msg.setText(
+            f"Se han realizado modificaciones en '{self.config.project_name}'.\n\n"
+            "¿Desea guardar los cambios antes de continuar?"
+        )
+        btn_save = msg.addButton("Guardar", QMessageBox.ButtonRole.AcceptRole)
+        btn_discard = msg.addButton("No guardar", QMessageBox.ButtonRole.DestructiveRole)
+        btn_cancel = msg.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+        msg.setDefaultButton(btn_save)
+        msg.exec()
+
+        clicked = msg.clickedButton()
+        if clicked == btn_cancel:
+            self.status_bar.showMessage(f"{action_title} cancelado: se conservaron los cambios actuales.")
+            return False
+
+        if clicked == btn_save:
+            prev_path = self.config.config_file_path
+            self._action_save_json()
+            # Si el usuario canceló el diálogo "Guardar como..." o sigue sucio, no continuamos
+            if getattr(self.config, "is_dirty", False) or (
+                prev_path is None and self.config.config_file_path is None
+            ):
+                return False
+
+        return True
 
 # ==============================================================================
 # 6'. DIÁLOGO ACERCA DE
