@@ -21,8 +21,8 @@ Compilación PyInstaller:
 
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G. — Arquitecto"
-__version__="0.5.0"
-__date__   ="6/dic/2026"
+__version__="0.5.1"
+__date__   ="9/dic/2026"
 
 
 import io
@@ -2237,7 +2237,7 @@ class UserConfigManager:
                 "permitir_capitulos_no_cte": True,
                 "traer_estructura_al_crear_fase": False,
                 "confirmar_eliminar_capitulo": True,
-                "activar_log": True,  # TODO: cambiar en producción
+                "activar_log": True,  # TODO: cambiar en producción a False
             },
             "compilacion": {
                 "marcadores_seccion": True,
@@ -6371,6 +6371,7 @@ class CROARMainWindow(QMainWindow):
 
     def _apply_user_app_config(self) -> None:
         self._show_main_toolbar_pref = False
+        self._show_status_bar_pref = True
         if not hasattr(self, "user_config") or self.user_config is None:
             return
         app_cfg = self.user_config.load_app_config()
@@ -6383,13 +6384,15 @@ class CROARMainWindow(QMainWindow):
         ui = app_cfg.get("interfaz", {})
         if isinstance(ui, dict):
             self._show_main_toolbar_pref = bool(ui.get("mostrar_barra_principal", False))
+            self._show_status_bar_pref = bool(ui.get("mostrar_barra_estado", True))
 
     def _save_user_app_config_values(
         self,
         permitir_capitulos_no_cte: Optional[bool] = None,
         traer_estructura_al_crear_fase: Optional[bool] = None,
-        mostrar_barra_estado: Optional[bool] = None,
         mostrar_barra_principal: Optional[bool] = None,
+        mostrar_barra_estado: Optional[bool] = None,
+        activar_log: Optional[bool] = None,
     ) -> None:
         if not hasattr(self, "user_config") or self.user_config is None:
             return
@@ -6400,10 +6403,12 @@ class CROARMainWindow(QMainWindow):
             comp["permitir_capitulos_no_cte"] = bool(permitir_capitulos_no_cte)
         if traer_estructura_al_crear_fase is not None:
             comp["traer_estructura_al_crear_fase"] = bool(traer_estructura_al_crear_fase)
-        if mostrar_barra_estado is not None:
-            ui["mostrar_barra_estado"] = bool(mostrar_barra_estado)
+        if activar_log is not None:
+            comp["activar_log"] = bool(activar_log)
         if mostrar_barra_principal is not None:
             ui["mostrar_barra_principal"] = bool(mostrar_barra_principal)
+        if mostrar_barra_estado is not None:
+            ui["mostrar_barra_estado"] = bool(mostrar_barra_estado)
         self.user_config.save_app_config(data)
 
     def _action_open_config_folder(self) -> None:
