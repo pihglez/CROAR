@@ -21,7 +21,7 @@ Compilación PyInstaller:
 
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G. — Arquitecto"
-__version__="0.5.1"
+__version__="0.5.2"
 __date__   ="9/dic/2026"
 
 
@@ -4134,89 +4134,71 @@ class CROARMainWindow(QMainWindow):
             }
         """)
         self.btn_hamburger.clicked.connect(self._show_hamburger_menu)
-
         tab_row.addWidget(self.phase_tab_bar)
         tab_row.addStretch(1)
         tab_row.addWidget(self.btn_hamburger)
         root_layout.addLayout(tab_row)
-
         kpi_layout = QHBoxLayout()
         kpi_layout.setSpacing(12)
-
         self.kpi_project = self._make_kpi_card("PROYECTO", self.config.project_name, clickable_value=True)
         if hasattr(self.kpi_project.value_label, "clicked"):
             self.kpi_project.value_label.clicked.connect(self._action_rename_project)
-
         self.kpi_sections = self._make_kpi_card("CAPÍTULOS / SECCIONES", str(len(self.config.get_main_sections())))
         self.kpi_files = self._make_kpi_card("ACTIVOS / EXCLUIDOS", "0 / 0")
         self.kpi_pages = self._make_kpi_card("PÁGINAS A COMPILAR", "0")
         self.kpi_compilations = self._make_kpi_card("COMPILACIONES / ÚLTIMA", "0  •  —")
-
         kpi_layout.addWidget(self.kpi_project, stretch=2)
         kpi_layout.addWidget(self.kpi_sections, stretch=1)
         kpi_layout.addWidget(self.kpi_files, stretch=1)
         kpi_layout.addWidget(self.kpi_pages, stretch=1)
         kpi_layout.addWidget(self.kpi_compilations, stretch=2)
         root_layout.addLayout(kpi_layout)
-
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setHandleWidth(6)
-
         left_panel = QWidget()
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(0, 0, 4, 0)
         left_layout.setSpacing(8)
-
         left_header = QHBoxLayout()
         self.lbl_structure_header = QLabel("ESTRUCTURA DOCUMENTAL (CTE)")
         self.lbl_structure_header.setStyleSheet("font-weight: 700; color: #94a3b8; font-size: 12px;")
         left_header.addWidget(self.lbl_structure_header)
         left_header.addStretch()
         left_layout.addLayout(left_header)
-
         self.tree_sections = SectionTreeWidget()
         self.tree_sections.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree_sections.customContextMenuRequested.connect(self._show_section_context_menu)
         self.tree_sections.currentItemChanged.connect(self._on_section_selected)
         self.tree_sections.files_dropped_on_section.connect(self._handle_dropped_paths_on_section)
         left_layout.addWidget(self.tree_sections)
-
         splitter.addWidget(left_panel)
-
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(4, 0, 0, 0)
         right_layout.setSpacing(8)
-
         stack_header = QHBoxLayout()
         self.lbl_active_section = QLabel("CAPÍTULO ACTIVO: MEMORIA")
         self.lbl_active_section.setStyleSheet("font-weight: 700; font-size: 15px; color: #60a5fa;")
-
         self.btn_add_pdf = QPushButton("+ Añadir PDF(s)")
         self.btn_add_pdf.setObjectName("PrimaryBtn")
         self.btn_add_pdf.clicked.connect(self._action_add_files)
-
         self.btn_move_up = QPushButton("▲ Subir")
         self.btn_move_up.setToolTip("Subir el documento seleccionado en el orden de unión")
         self.btn_move_up.clicked.connect(lambda: self._move_selected_doc(-1))
-
         self.btn_move_down = QPushButton("▼ Bajar")
         self.btn_move_down.setToolTip("Bajar el documento seleccionado en el orden de unión")
         self.btn_move_down.clicked.connect(lambda: self._move_selected_doc(1))
-
         stack_header.addWidget(self.lbl_active_section)
         stack_header.addStretch()
         stack_header.addWidget(self.btn_move_up)
         stack_header.addWidget(self.btn_move_down)
         stack_header.addWidget(self.btn_add_pdf)
         right_layout.addLayout(stack_header)
-
         self.lbl_hint = QLabel(
             "Arrastre archivos .pdf aquí, reordene documentos o use clic derecho sobre capítulos/documentos."
         )
         self.lbl_hint.setStyleSheet("color: #64748b; font-size: 11px;")
         right_layout.addWidget(self.lbl_hint)
-
         self.list_stack = DocumentStackWidget()
         self.list_stack.external_files_dropped.connect(
             lambda paths: self._handle_dropped_paths_on_section(self.current_section, paths)
@@ -4225,14 +4207,11 @@ class CROARMainWindow(QMainWindow):
         self.list_stack.context_menu_requested.connect(self._show_document_context_menu)
         self.list_stack.itemDoubleClicked.connect(lambda _: self._action_on_double_click())
         right_layout.addWidget(self.list_stack)
-
         splitter.addWidget(right_panel)
         splitter.setSizes([320, 890])
         root_layout.addWidget(splitter, stretch=1)
-
         footer_layout = QHBoxLayout()
         footer_layout.setSpacing(12)
-
         self.btn_settings = QPushButton()
         self.btn_settings.setObjectName("GearBtn")
         self.btn_settings.setIcon(build_gear_icon(20, "#e2e8f0"))
@@ -4240,31 +4219,28 @@ class CROARMainWindow(QMainWindow):
         self.btn_settings.setFixedSize(36, 36)
         self.btn_settings.setToolTip("Configuración")
         self.btn_settings.clicked.connect(self._show_pdf_settings_menu)
-
         self.lbl_compile_history = QLabel("Compilaciones: 0 | Última: —")
         self.lbl_compile_history.setStyleSheet("color: #94a3b8; font-size: 12px;")
-
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
         self.progress_bar.setFixedWidth(220)
         self.progress_bar.setTextVisible(True)
-
         self.btn_compile = QPushButton("⚙ COMPILAR FASE PDF")
         self.btn_compile.setObjectName("SuccessBtn")
         self.btn_compile.clicked.connect(self._action_compile_pdf)
-
         footer_layout.addWidget(self.btn_settings)
         footer_layout.addWidget(self.lbl_compile_history)
         footer_layout.addStretch()
         footer_layout.addWidget(self.progress_bar)
         footer_layout.addWidget(self.btn_compile)
         root_layout.addLayout(footer_layout)
-
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
+        self.status_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.status_bar.customContextMenuRequested.connect(self._show_status_bar_context_menu)
         self.status_bar.showMessage(f"Listo. Log en: {self.log_path.name}")
-
         self._apply_saved_toolbar_visibility()
+        self._apply_saved_status_bar_visibility()
 
     # --- Gestión de pestañas de fase ---
 
@@ -4615,9 +4591,7 @@ class CROARMainWindow(QMainWindow):
         con la esquina superior izquierda del botón de configuración.
         """
         menu = QMenu(self)
-
         bookmarks_menu = menu.addMenu("Marcadores")
-
         act_sec = QAction("Marcadores por capítulo CTE", bookmarks_menu)
         act_sec.setCheckable(True)
         act_sec.setChecked(self.config.add_section_cover_bookmarks)
@@ -4660,11 +4634,16 @@ class CROARMainWindow(QMainWindow):
         menu.addSeparator()
 
         ui_menu = menu.addMenu("Interfaz")
+
         act_show_toolbar = QAction("Mostrar barra principal", ui_menu)
         act_show_toolbar.setCheckable(True)
         act_show_toolbar.setChecked(self._is_main_toolbar_visible())
         act_show_toolbar.toggled.connect(self._on_toggle_main_toolbar)
         ui_menu.addAction(act_show_toolbar)
+
+        act_status_bar = self._ensure_toggle_status_bar_action()
+        self._sync_status_bar_action_text()
+        ui_menu.addAction(act_status_bar)
 
         beh_menu = menu.addMenu("Comportamiento")
 
@@ -6466,6 +6445,52 @@ class CROARMainWindow(QMainWindow):
                 return False
 
         return True
+
+    def _ensure_toggle_status_bar_action(self) -> QAction:
+        if not hasattr(self, "_act_toggle_status_bar") or self._act_toggle_status_bar is None:
+            self._act_toggle_status_bar = QAction(self)
+            self._act_toggle_status_bar.triggered.connect(self._on_toggle_status_bar)
+        self._sync_status_bar_action_text()
+        return self._act_toggle_status_bar
+
+    def _is_status_bar_visible(self) -> bool:
+        if not hasattr(self, "status_bar") or self.status_bar is None:
+            return True
+        return bool(self.status_bar.isVisible())
+
+    def _sync_status_bar_action_text(self) -> None:
+        if not hasattr(self, "_act_toggle_status_bar") or self._act_toggle_status_bar is None:
+            return
+        if self._is_status_bar_visible():
+            self._act_toggle_status_bar.setText("Ocultar barra de estado")
+        else:
+            self._act_toggle_status_bar.setText("Mostrar barra de estado")
+
+    def _set_status_bar_visible(self, visible: bool, *, persist: bool = True) -> None:
+        target = bool(visible)
+        if hasattr(self, "status_bar") and self.status_bar is not None:
+            self.status_bar.setVisible(target)
+        self._sync_status_bar_action_text()
+        if persist:
+            self._save_user_app_config_values(mostrar_barra_estado=target)
+
+    def _on_toggle_status_bar(self) -> None:
+        self._set_status_bar_visible(not self._is_status_bar_visible(), persist=True)
+
+    def _apply_saved_status_bar_visibility(self) -> None:
+        visible = bool(getattr(self, "_show_status_bar_pref", True))
+        self._set_status_bar_visible(visible, persist=False)
+
+    def _show_status_bar_context_menu(self, pos: QPoint) -> None:
+        if not hasattr(self, "status_bar") or self.status_bar is None:
+            return
+        if not self._is_status_bar_visible():
+            return
+        menu = QMenu(self.status_bar)
+        act = self._ensure_toggle_status_bar_action()
+        self._sync_status_bar_action_text()
+        menu.addAction(act)
+        menu.exec(self.status_bar.mapToGlobal(pos))
 
 # ==============================================================================
 # 6'. DIÁLOGO ACERCA DE
