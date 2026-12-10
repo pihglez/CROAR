@@ -2,15 +2,13 @@
 #-------------------------------------------------------------------------------
 # Name:        Compilador de pROyectos de ARquitectura
 # Purpose:
-"""
-CROAR - Compilador de pROyectos de ARquitectura
-Herramienta multiplataforma para estructurar, organizar y compilar proyectos
-de arquitectura en PDF según el Código Técnico de la Edificación (CTE).
-
-Requisitos: Python 3.10+, PySide6, pypdf
-Compilación PyInstaller:
-    pyinstaller --noconfirm --onefile --windowed --name CROAR croar.py
-"""
+# CROAR - Compilador de pROyectos de ARquitectura
+# Herramienta multiplataforma para estructurar, organizar y compilar proyectos
+# de arquitectura en PDF según el Código Técnico de la Edificación (CTE).
+#
+# Requisitos: Python 3.10+, PySide6, pypdf
+# Compilación PyInstaller:
+#     pyinstaller --noconfirm --onefile --windowed --name CROAR croar.py
 #
 # Author:      Pedro I. Hernández G. :: Arquitecto
 #
@@ -485,7 +483,7 @@ class DocumentItem:
             included = raw_data.get("included", True)
             generate_bookmarks = raw_data.get("generate_bookmarks", True)
         else:
-            raise ValueError("Formato de entrada de documento no reconocido en JSON.")
+            raise ValueError("Formato de entrada de documento no reconocido.")
 
         p = Path(raw_path)
         if not p.is_absolute() and base_dir is not None:
@@ -1495,7 +1493,7 @@ class ProjectConfig:
 
     def save_to_file(self, path: str) -> None:
         target = Path(path)
-        LOGGER.info("Guardando configuración JSON en: %s", target)
+        LOGGER.info("Guardando configuración en: %s", target)
         with target.open("w", encoding="utf-8") as f:
             json.dump(self.to_json_dict(), f, indent=4, ensure_ascii=False)
         self.config_file_path = target
@@ -1508,7 +1506,7 @@ class ProjectConfig:
         labels: Optional[Dict[str, str]] = None,
     ) -> Dict[str, List[DocumentItem]]:
         if not isinstance(raw_docs, dict) or not raw_docs:
-            raise ValueError("La estructura 'documentos' debe ser un objeto JSON con al menos una sección.")
+            raise ValueError("La estructura 'documentos' debe ser un objeto con, al menos, una sección.")
         parsed: Dict[str, List[DocumentItem]] = {}
         target_labels = labels if labels is not None else self.section_labels
 
@@ -1532,12 +1530,12 @@ class ProjectConfig:
     def parse_json_bundle(self, path: str) -> LoadedJsonBundle:
         """Lee y valida un JSON de configuración (multifase o legado) sin mutar el estado."""
         target = Path(path)
-        LOGGER.info("Leyendo configuración JSON desde: %s", target)
+        LOGGER.info("Leyendo archivo de configuración desde: %s", target)
         with target.open("r", encoding="utf-8") as f:
             data = json.load(f)
 
         if not isinstance(data, dict):
-            raise ValueError("El archivo JSON no contiene un objeto raíz válido.")
+            raise ValueError("El archivo no contiene un objeto raíz válido.")
 
         base_dir = target.parent
         project_name = data.get("proyecto", target.stem)
@@ -1643,7 +1641,7 @@ class ProjectConfig:
                         chapters_map[p_key] = main_secs
         else:
             if "documentos" not in data:
-                raise ValueError("El archivo JSON no contiene 'fases' ni la clave raíz 'documentos'.")
+                raise ValueError("El archivo seleccionado no contiene 'fases' ni la clave raíz 'documentos'.")
             p_docs = self._parse_section_docs(data["documentos"], base_dir=base_dir, labels=labels)
             opts = data.get("opciones", {})
             active_key = sanitize_section_key(str(data.get("fase_activa", "proyecto_ejecucion"))) or "proyecto_ejecucion"
@@ -1681,7 +1679,7 @@ class ProjectConfig:
                 chapters_map[active_key] = main_secs
 
         if not loaded_phases:
-            raise ValueError("No se encontraron fases válidas en el archivo JSON.")
+            raise ValueError("No se encontraron fases válidas en el archivo seleccionado.")
 
         raw_tab_order = vis_dict.get("orden_pestanas_fases")
         if isinstance(raw_tab_order, list) and raw_tab_order:
@@ -1853,7 +1851,7 @@ class ProjectConfig:
             )
             self._normalize_order(phase)
 
-        LOGGER.info("Configuración JSON aplicada (%d fase(s)).", len(self.phases))
+        LOGGER.info("Configuración aplicada (%d fase(s)).", len(self.phases))
         self.mark_clean()
 
     def load_from_file(self, path: str) -> None:
@@ -2210,7 +2208,7 @@ class PDFCompilerWorker(QThread):
 class UserConfigManager:
     """Gestiona carpeta y archivos JSON de configuración de usuario en Windows, macOS y Linux."""
 
-    CONFIG_FILENAME = "croar.config"
+    CONFIG_FILENAME = "croar.config"  # También, archivo JSON
     RECENTS_FILENAME = "croar-recents.json"
     METADATA_FILENAME = "croar-metadata.json"
     MAX_RECENTS = 10
@@ -6003,7 +6001,7 @@ class CROARMainWindow(QMainWindow):
 
     def _open_json_file_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Cargar Configuración JSON", "", "Archivos JSON (*.json)"
+            self, "Cargar Configuración", "", "Archivos de configuración JSON (*.json)"
         )
         if path:
             self._load_json_path(path)
@@ -6091,7 +6089,7 @@ class CROARMainWindow(QMainWindow):
         """Pregunta si sustituir el proyecto actual o fusionar el JSON con él."""
         msg = QMessageBox(self)
         msg.setIcon(QMessageBox.Icon.Question)
-        msg.setWindowTitle("Cargar o fusionar configuración JSON")
+        msg.setWindowTitle("Cargar o fusionar configuración")
         msg.setText(
             f"El proyecto actual contiene documentos.\n\n"
             f"¿Cómo desea abrir '{json_file.name}'?"
@@ -6134,9 +6132,9 @@ class CROARMainWindow(QMainWindow):
             self._refresh_all()
             self.status_bar.showMessage(f"Configuración fusionada: {path}")
         except Exception as e:
-            LOGGER.error("Error al fusionar JSON '%s':\n%s", path, traceback.format_exc())
+            LOGGER.error("Error al fusionar '%s':\n%s", path, traceback.format_exc())
             QMessageBox.critical(
-                self, "Error al fusionar JSON", f"No se pudo fusionar la configuración:\n{e}"
+                self, "Error al fusionar", f"No se pudo fusionar la configuración:\n{e}"
             )
 
     def _load_json_path(self, path: str):
@@ -6196,8 +6194,8 @@ class CROARMainWindow(QMainWindow):
             self._refresh_all()
             self.status_bar.showMessage(f"Configuración cargada: {path}")
         except Exception as e:
-            LOGGER.error("Error al cargar JSON '%s':\n%s", path, traceback.format_exc())
-            QMessageBox.critical(self, "Error al cargar JSON", f"No se pudo leer la configuración:\n{e}")
+            LOGGER.error("Error al cargar archivo '%s':\n%s", path, traceback.format_exc())
+            QMessageBox.critical(self, "Error al cargar archivo", f"No se pudo leer la configuración:\n{e}")
 
     def _action_save_json(self):
         if self.config.config_file_path:
@@ -6210,7 +6208,7 @@ class CROARMainWindow(QMainWindow):
                     self.user_config.add_recent_file(str(target.resolve()))
                 self.status_bar.showMessage(f"Guardado en {self.config.config_file_path}")
             except Exception as e:
-                LOGGER.error("Error al guardar JSON:\n%s", traceback.format_exc())
+                LOGGER.error("Error al guardar archivo:\n%s", traceback.format_exc())
                 QMessageBox.critical(self, "Error al guardar", str(e))
         else:
             self._action_save_json_as()
@@ -6218,7 +6216,7 @@ class CROARMainWindow(QMainWindow):
     def _action_save_json_as(self):
         default_name = f"{self.config.project_name}.json"
         path, _ = QFileDialog.getSaveFileName(
-            self, "Guardar Configuración JSON", default_name, "Archivos JSON (*.json)"
+            self, "Guardar Configuración en archivo", default_name, "Archivos de configuración (*.json)"
         )
         if path:
             try:
@@ -6230,8 +6228,8 @@ class CROARMainWindow(QMainWindow):
                     self.user_config.add_recent_file(str(target.resolve()))
                 self.status_bar.showMessage(f"Configuración guardada en {path}")
             except Exception as e:
-                LOGGER.error("Error al guardar JSON como '%s':\n%s", path, traceback.format_exc())
-                QMessageBox.critical(self, "Error al guardar JSON", str(e))
+                LOGGER.error("Error al guardar archivo en '%s':\n%s", path, traceback.format_exc())
+                QMessageBox.critical(self, "Error al guardar archivo", str(e))
 
     def _action_compile_pdf(self):
         active_files, total_pages, errors, _ = self.config.get_summary_stats()
