@@ -19,8 +19,8 @@
 
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G. — Arquitecto"
-__version__="0.5.2"
-__date__   ="9/dic/2026"
+__version__="0.5.3"
+__date__   ="13/dic/2026"
 
 
 import io
@@ -509,6 +509,50 @@ class PdfMetadataConfig:
     subject: str = ""
     keywords: str = ""
 
+    def has_any_value(self) -> bool:
+        return any(
+            bool((val or "").strip())
+            for val in (self.title, self.author, self.subject, self.keywords)
+        )
+
+    def completion_state(self) -> str:
+        """
+        Devuelve:
+        - 'complete': titulo, autor, asunto y palabras_clave rellenos
+        - 'partial': al menos titulo, autor y asunto rellenos
+        - 'none': sin metadatos (falta titulo o autor, o ambos vacíos)
+        """
+        t = bool((self.title or "").strip())
+        a = bool((self.author or "").strip())
+        s = bool((self.subject or "").strip())
+        k = bool((self.keywords or "").strip())
+
+        if t and a and s and k:
+            return "complete"
+        if t and a and s:
+            return "partial"
+        return "none"
+
+    def clone_for_new_phase(self, inherit_fixed: bool = False) -> "PdfMetadataConfig":
+        """Crea metadatos para una fase nueva: hereda campos fijos si está activo, variables en blanco."""
+        return PdfMetadataConfig(
+            title="",
+            author=(self.author or "").strip() if inherit_fixed else "",
+            subject="",
+            keywords="",
+        )
+
+    @classmethod
+    def from_profile_dict(cls, raw: Optional[dict]) -> "PdfMetadataConfig":
+        if not isinstance(raw, dict):
+            return cls()
+        return cls(
+            title=str(raw.get("titulo", "") or ""),
+            author=str(raw.get("autor", "") or ""),
+            subject=str(raw.get("asunto", "") or ""),
+            keywords=str(raw.get("palabras_clave", "") or ""),
+        )
+
     def to_dict(self) -> dict:
         return {
             "title": self.title,
@@ -663,6 +707,7 @@ class ProjectConfig:
         self.active_phase_key: str = "proyecto_basico"
         self.allow_non_cte_chapters: bool = True
         self.copy_structure_on_new_phase: bool = False
+        self.inherit_metadata_on_new_phase: bool = True
         self.compilation_count: int = 0
         self.last_compilation_date: str = ""
         self.phase_tab_order: List[str] = []
@@ -675,6 +720,8 @@ class ProjectConfig:
             self.allow_non_cte_chapters = True
         if not hasattr(self, "copy_structure_on_new_phase"):
             self.copy_structure_on_new_phase = False
+        if not hasattr(self, "inherit_metadata_on_new_phase"):
+            self.inherit_metadata_on_new_phase = True
 
     def get_predefined_chapters_for_phase(self, phase_key: str) -> Optional[List[str]]:
         clean_key = sanitize_section_key(phase_key)
@@ -1713,6 +1760,14 @@ class ProjectConfig:
         setattr(bundle, "last_compilation_date", project_last_comp)
         return bundle
 
+    def apply_default_metadata_profile(self, metadata: PdfMetadataConfig) -> bool:
+        """Aplica metadatos del perfil por defecto si tiene al menos un campo no vacío."""
+        if not isinstance(metadata, PdfMetadataConfig) or not metadata.has_any_value():
+            return False
+        for phase in self.phases:
+            phase.pdf_metadata = copy.deepcopy(metadata)
+        return True
+
     def apply_loaded_json_bundle(
         self,
         bundle: LoadedJsonBundle,
@@ -2229,13 +2284,14 @@ class UserConfigManager:
             "interfaz": {
                 "tema": "sistema",
                 "mostrar_barra_estado": True,
-                "mostrar_barra_principal": True,  # TODO: cambiar en producción
+                "mostrar_barra_principal": False,  # TODO: cambiar en producción
             },
             "comportamiento": {
                 "permitir_capitulos_no_cte": True,
                 "traer_estructura_al_crear_fase": False,
+                "heredar_metadatos_fase_actual": False,
                 "confirmar_eliminar_capitulo": True,
-                "activar_log": False,  # TODO: cambiar en producción a False
+                "activar_log": False,
             },
             "compilacion": {
                 "marcadores_seccion": True,
@@ -2494,7 +2550,6 @@ class MetadataDialog(QDialog):
 
         layout = QVBoxLayout(self)
 
-        # Selector de perfil de metadatos
         profile_row = QHBoxLayout()
         profile_row.addWidget(QLabel("Perfil:"))
         self.cmb_profile = QComboBox(self)
@@ -2502,7 +2557,6 @@ class MetadataDialog(QDialog):
         profile_row.addWidget(self.cmb_profile, stretch=1)
         layout.addLayout(profile_row)
 
-        # Campos del formulario
         form = QFormLayout()
 
         self.txt_title = QLineEdit(metadata.title)
@@ -2523,7 +2577,6 @@ class MetadataDialog(QDialog):
         form.addRow("Palabras clave:", self.txt_keywords)
         layout.addLayout(form)
 
-        # Fila inferior: botón a la izquierda para guardar/cargar por defecto + Aceptar/Cancelar
         bottom_layout = QHBoxLayout()
 
         self.btn_defaults = QPushButton("Por defecto", self)
@@ -2556,7 +2609,26 @@ class MetadataDialog(QDialog):
 
         layout.addLayout(bottom_layout)
 
+        self._initialize_form_values(metadata)
+
+    def _initialize_form_values(self, current_metadata: PdfMetadataConfig) -> None:
         self._reload_profiles()
+        if current_metadata.has_any_value():
+            self._apply_fields({
+                "titulo": current_metadata.title,
+                "autor": current_metadata.author,
+                "asunto": current_metadata.subject,
+                "palabras_clave": current_metadata.keywords,
+            })
+            return
+
+        profile_name = self.cmb_profile.currentText().strip() or "Por defecto"
+        prof_meta = self.user_config.get_profile_metadata(profile_name)
+        if any(
+            bool((prof_meta.get(k) or "").strip())
+            for k in ("titulo", "autor", "asunto", "palabras_clave")
+        ):
+            self._apply_fields(prof_meta)
 
     def _reload_profiles(self, selected_profile: Optional[str] = None) -> None:
         profiles = self.user_config.get_metadata_profiles()
@@ -4041,6 +4113,7 @@ class CROARMainWindow(QMainWindow):
         self.config = ProjectConfig()
         self._ensure_config_extensions()
         self._apply_user_app_config()
+        self._apply_default_metadata_if_present()
 
         self.current_section: str = self.config.get_sections()[0]
         self.worker: Optional[PDFCompilerWorker] = None
@@ -4060,6 +4133,8 @@ class CROARMainWindow(QMainWindow):
             self.config.allow_non_cte_chapters = True
         if not hasattr(self.config, "copy_structure_on_new_phase"):
             self.config.copy_structure_on_new_phase = False
+        if not hasattr(self.config, "inherit_metadata_on_new_phase"):
+            self.config.inherit_metadata_on_new_phase = False
         if not hasattr(self.config, "compilation_count"):
             self.config.compilation_count = 0
         if not hasattr(self.config, "last_compilation_date"):
@@ -4160,8 +4235,10 @@ class CROARMainWindow(QMainWindow):
         left_header = QHBoxLayout()
         self.lbl_structure_header = QLabel("ESTRUCTURA DOCUMENTAL (CTE)")
         self.lbl_structure_header.setStyleSheet("font-weight: 700; color: #94a3b8; font-size: 12px;")
+        self.lbl_metadata_indicator = QLabel()
         left_header.addWidget(self.lbl_structure_header)
         left_header.addStretch()
+        left_header.addWidget(self.lbl_metadata_indicator)
         left_layout.addLayout(left_header)
         self.tree_sections = SectionTreeWidget()
         self.tree_sections.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -4370,6 +4447,11 @@ class CROARMainWindow(QMainWindow):
             created.is_custom = is_custom
             created.compilation_count = 0
             created.last_compilation_date = ""
+
+            inherit_meta = bool(getattr(self.config, "inherit_metadata_on_new_phase", False))
+            created.pdf_metadata = source_phase.pdf_metadata.clone_for_new_phase(
+                inherit_fixed=inherit_meta
+            )
 
             if bool(getattr(self.config, "copy_structure_on_new_phase", False)) and source_phase is not created:
                 self._copy_phase_structure_and_docs(source_phase, created)
@@ -4667,9 +4749,15 @@ class CROARMainWindow(QMainWindow):
         act_bring_struct.toggled.connect(self._on_toggle_copy_structure_on_new_phase)
         beh_menu.addAction(act_bring_struct)
 
+        act_inherit_meta = QAction("Heredar metadatos de fase actual", beh_menu)
+        act_inherit_meta.setCheckable(True)
+        act_inherit_meta.setChecked(bool(getattr(self.config, "inherit_metadata_on_new_phase", False)))
+        act_inherit_meta.toggled.connect(self._on_toggle_inherit_metadata_on_new_phase)
+        beh_menu.addAction(act_inherit_meta)
+
         act_enable_log = QAction("Activar log", beh_menu)
         act_enable_log.setCheckable(True)
-        act_enable_log.setChecked(bool(getattr(self, "logging_enabled", True)))
+        act_enable_log.setChecked(bool(getattr(self, "logging_enabled", False)))
         act_enable_log.toggled.connect(self._on_toggle_logging)
         beh_menu.addAction(act_enable_log)
 
@@ -4836,6 +4924,7 @@ class CROARMainWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.config.pdf_metadata = dlg.get_metadata()
             self.config.mark_dirty()
+            self._refresh_metadata_indicator()
             self.status_bar.showMessage("Metadatos del PDF actualizados.")
 
     def _create_toolbar(self):
@@ -4920,6 +5009,14 @@ class CROARMainWindow(QMainWindow):
         lay.addWidget(lbl_t)
         lay.addWidget(lbl_v)
         return card
+
+    def _apply_default_metadata_if_present(self) -> None:
+        if not hasattr(self, "user_config") or self.user_config is None:
+            return
+        raw_default = self.user_config.get_profile_metadata("Por defecto")
+        default_meta = PdfMetadataConfig.from_profile_dict(raw_default)
+        if default_meta.has_any_value():
+            self.config.apply_default_metadata_profile(default_meta)
 
     def _apply_ordered_phases_from_config(self) -> None:
         tab_order = getattr(self.config, "phase_tab_order", None)
@@ -5734,6 +5831,7 @@ class CROARMainWindow(QMainWindow):
         if reply == QMessageBox.StandardButton.Yes:
             self.config.reset_to_default()
             self._ensure_config_extensions()
+            self._apply_default_metadata_if_present()
             self.config.mark_clean()
             secs = self.config.get_sections()
             self._set_current_section(secs[0] if secs else "memoria")
@@ -6327,6 +6425,49 @@ class CROARMainWindow(QMainWindow):
         msg.exec()
         return msg.clickedButton() == btn_convert
 
+    def _on_toggle_inherit_metadata_on_new_phase(self, checked: bool) -> None:
+        self.config.inherit_metadata_on_new_phase = bool(checked)
+        self._save_user_app_config_values(heredar_metadatos_fase_actual=bool(checked))
+        estado = "activada" if checked else "desactivada"
+        self.status_bar.showMessage(
+            f"Opción 'Heredar metadatos de fase actual' {estado}."
+        )
+
+    def _refresh_metadata_indicator(self) -> None:
+        if not hasattr(self, "lbl_metadata_indicator"):
+            return
+        meta = self.config.pdf_metadata
+        state = meta.completion_state() if isinstance(meta, PdfMetadataConfig) else "none"
+
+        if state == "complete":
+            text = "● Metadatos"
+            tooltip = "Metadatos completos (título, autor, asunto y palabras clave asignados)"
+            style = (
+                "background-color: #052e16; color: #86efac; "
+                "border: 1px solid #22c55e; border-radius: 5px; "
+                "padding: 2px 8px; font-size: 11px; font-weight: 700;"
+            )
+        elif state == "partial":
+            text = "● Metadatos"
+            tooltip = "Metadatos parcialmente asignados (título, autor y asunto)"
+            style = (
+                "background-color: #431407; color: #fdba74; "
+                "border: 1px solid #f97316; border-radius: 5px; "
+                "padding: 2px 8px; font-size: 11px; font-weight: 700;"
+            )
+        else:
+            text = "● Metadatos"
+            tooltip = "Sin metadatos asignados (faltan título o autor)"
+            style = (
+                "background-color: #451a1a; color: #fca5a5; "
+                "border: 1px solid #ef4444; border-radius: 5px; "
+                "padding: 2px 8px; font-size: 11px; font-weight: 700;"
+            )
+
+        self.lbl_metadata_indicator.setText(text)
+        self.lbl_metadata_indicator.setToolTip(tooltip)
+        self.lbl_metadata_indicator.setStyleSheet(style)
+
     def _on_toggle_allow_non_cte_chapters(self, checked: bool) -> None:
         self.config.allow_non_cte_chapters = bool(checked)
         self._save_user_app_config_values(permitir_capitulos_no_cte=bool(checked))
@@ -6345,6 +6486,7 @@ class CROARMainWindow(QMainWindow):
         if hasattr(self, "lbl_structure_header"):
             mode = "CTE" if self.config.is_phase_structure_cte() else "NO-CTE"
             self.lbl_structure_header.setText(f"ESTRUCTURA DOCUMENTAL ({mode})")
+        self._refresh_metadata_indicator()
 
     def _apply_user_app_config(self) -> None:
         self._show_main_toolbar_pref = False
@@ -6358,9 +6500,8 @@ class CROARMainWindow(QMainWindow):
                 self.config.allow_non_cte_chapters = bool(comp["permitir_capitulos_no_cte"])
             if "traer_estructura_al_crear_fase" in comp:
                 self.config.copy_structure_on_new_phase = bool(comp["traer_estructura_al_crear_fase"])
-            if "activar_log" in comp:
-                self.logging_enabled = bool(comp["activar_log"])
-        self._set_logging_enabled_runtime(self.logging_enabled)
+            if "heredar_metadatos_fase_actual" in comp:
+                self.config.inherit_metadata_on_new_phase = bool(comp["heredar_metadatos_fase_actual"])
         ui = app_cfg.get("interfaz", {})
         if isinstance(ui, dict):
             self._show_main_toolbar_pref = bool(ui.get("mostrar_barra_principal", False))
@@ -6370,6 +6511,7 @@ class CROARMainWindow(QMainWindow):
         self,
         permitir_capitulos_no_cte: Optional[bool] = None,
         traer_estructura_al_crear_fase: Optional[bool] = None,
+        heredar_metadatos_fase_actual: Optional[bool] = None,
         mostrar_barra_principal: Optional[bool] = None,
         mostrar_barra_estado: Optional[bool] = None,
         activar_log: Optional[bool] = None,
@@ -6383,6 +6525,8 @@ class CROARMainWindow(QMainWindow):
             comp["permitir_capitulos_no_cte"] = bool(permitir_capitulos_no_cte)
         if traer_estructura_al_crear_fase is not None:
             comp["traer_estructura_al_crear_fase"] = bool(traer_estructura_al_crear_fase)
+        if heredar_metadatos_fase_actual is not None:
+            comp["heredar_metadatos_fase_actual"] = bool(heredar_metadatos_fase_actual)
         if activar_log is not None:
             comp["activar_log"] = bool(activar_log)
         if mostrar_barra_principal is not None:
