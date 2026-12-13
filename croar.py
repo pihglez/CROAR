@@ -37,6 +37,11 @@ from pathlib import Path
 # 0. SISTEMA DE LOGGING (croar.log) - INICIALIZADO ANTES DE LIBRERÍAS EXTERNAS
 # ==============================================================================
 
+LOG_FILENAME = "croar.log"
+_LOG_FORMATTER = logging.Formatter(
+    "%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
 LOGGER = logging.getLogger("CROAR")
 
 
@@ -45,20 +50,28 @@ def get_log_file_path() -> Path:
     Determina una ruta escribible para croar.log tanto en ejecución directa
     como en binarios empaquetados con PyInstaller.
     """
-    if getattr(sys, "frozen", False):
-        base_dir = Path(sys.executable).resolve().parent
-    else:
-        base_dir = Path(__file__).resolve().parent
+    return resolve_user_config_dir("CROAR") / LOG_FILENAME
 
-    candidate = base_dir / "croar.log"
-    try:
-        candidate.touch(exist_ok=True)
-        return candidate
-    except OSError:
-        fallback = Path.home() / "croar.log"
-        fallback.touch(exist_ok=True)
-        return fallback
 
+def _ensure_file_handler(log_path: Path) -> None:
+    """Garantiza que exista el directorio y el FileHandler de croar.log."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_target = log_path.resolve()
+
+    for handler in LOGGER.handlers:
+        if isinstance(handler, logging.FileHandler):
+            try:
+                if Path(handler.baseFilename).resolve() == resolved_target:
+                    handler.setFormatter(_LOG_FORMATTER)
+                    return
+            except Exception:
+                pass
+
+    LOGGER.handlers.clear()
+    file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(_LOG_FORMATTER)
+    LOGGER.addHandler(file_handler)
 
 def resolve_user_config_dir(app_dir_name: str = "CROAR") -> Path:
     """
@@ -87,11 +100,11 @@ def _resolve_startup_config_dir() -> Path:
 def read_startup_log_enabled() -> bool:
     """
     Lee 'comportamiento.activar_log' desde croar.config al arrancar.
-    Si el archivo aún no existe o no puede leerse, devuelve True por defecto.
+    Por defecto devuelve False (desactivado).
     """
     cfg_path = _resolve_startup_config_dir() / "croar.config"
     if not cfg_path.is_file():
-        return True
+        return False
     try:
         with cfg_path.open("r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -101,54 +114,41 @@ def read_startup_log_enabled() -> bool:
                 return bool(comp["activar_log"])
     except Exception:
         pass
-    return True
+    return False
 
 
 def apply_logging_enabled_state(enabled: bool) -> None:
     """Activa o desactiva el logger global en cualquier momento."""
     active = bool(enabled)
-    LOGGER.disabled = not active
     if active:
+        _ensure_file_handler(get_log_file_path())
+        LOGGER.disabled = False
         LOGGER.setLevel(logging.DEBUG)
         for handler in LOGGER.handlers:
             handler.setLevel(logging.DEBUG)
     else:
         LOGGER.setLevel(logging.CRITICAL + 1)
+        LOGGER.disabled = True
 
 
 def setup_logging() -> Path:
-    """Configura el logger para guardar trazas de arranque, UI y compilación.
-       TODO:
-       Arranque antes de CROARMainWindow: el arranque inicial (setup_logging())
-       ya ocurre al importar el módulo antes de crear la ventana; si se quiere que al
-       abrir la aplicación respete "activar_log" desde el primer instante antes del
-       primer LOGGER.info(...) de CROARMainWindow, hay que modificar el código y leer
-       croar.config también en el arranque.
-    """
+    """Configura el logger respetando 'activar_log' (False por defecto) desde el inicio."""
     log_path = get_log_file_path()
-    LOGGER.setLevel(logging.DEBUG)
-    LOGGER.handlers.clear()
-
-    formatter = logging.Formatter(
-        "%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S"
-    )
-
-    file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
-    file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(formatter)
-    LOGGER.addHandler(file_handler)
-
     startup_log_enabled = read_startup_log_enabled()
-    apply_logging_enabled_state(startup_log_enabled)
 
-    LOGGER.info("==========================================================")
-    LOGGER.info(
-        "Iniciando CROAR | Python %s | Frozen=%s",
-        sys.version.split()[0],
-        getattr(sys, "frozen", False)
-    )
-    LOGGER.info("Archivo de log activo en: %s", log_path)
+    if startup_log_enabled:
+        _ensure_file_handler(log_path)
+        apply_logging_enabled_state(True)
+        LOGGER.info("==========================================================")
+        LOGGER.info(
+            "Iniciando CROAR | Python %s | Frozen=%s",
+            sys.version.split()[0],
+            getattr(sys, "frozen", False),
+        )
+        LOGGER.info("Archivo de log activo en: %s", log_path)
+    else:
+        apply_logging_enabled_state(False)
+
     return log_path
 
 
@@ -2235,7 +2235,7 @@ class UserConfigManager:
                 "permitir_capitulos_no_cte": True,
                 "traer_estructura_al_crear_fase": False,
                 "confirmar_eliminar_capitulo": True,
-                "activar_log": True,  # TODO: cambiar en producción a False
+                "activar_log": False,  # TODO: cambiar en producción a False
             },
             "compilacion": {
                 "marcadores_seccion": True,
@@ -4684,16 +4684,16 @@ class CROARMainWindow(QMainWindow):
 
     def _set_logging_enabled_runtime(self, enabled: bool) -> None:
         self.logging_enabled = bool(enabled)
-        if self.logging_enabled and not LOGGER.handlers:
-            setup_logging()
+        self.log_path = get_log_file_path()
         apply_logging_enabled_state(self.logging_enabled)
 
     def _on_toggle_logging(self, checked: bool) -> None:
         enabled = bool(checked)
+        self._set_logging_enabled_runtime(enabled)
         estado = "activado" if enabled else "desactivado"
         info = f"Registro de log {estado}."
-        LOGGER.info(info)
-        self._set_logging_enabled_runtime(enabled)
+        if enabled:
+            LOGGER.info(info)
         self._save_user_app_config_values(activar_log=enabled)
         self.status_bar.showMessage(info)
 
@@ -6358,6 +6358,9 @@ class CROARMainWindow(QMainWindow):
                 self.config.allow_non_cte_chapters = bool(comp["permitir_capitulos_no_cte"])
             if "traer_estructura_al_crear_fase" in comp:
                 self.config.copy_structure_on_new_phase = bool(comp["traer_estructura_al_crear_fase"])
+            if "activar_log" in comp:
+                self.logging_enabled = bool(comp["activar_log"])
+        self._set_logging_enabled_runtime(self.logging_enabled)
         ui = app_cfg.get("interfaz", {})
         if isinstance(ui, dict):
             self._show_main_toolbar_pref = bool(ui.get("mostrar_barra_principal", False))
