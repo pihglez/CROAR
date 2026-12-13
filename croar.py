@@ -5839,9 +5839,19 @@ class CROARMainWindow(QMainWindow):
             self.status_bar.showMessage("Nuevo proyecto iniciado.")
 
     def _action_rename_project(self):
-        name, ok = QInputDialog.getText(
-            self, "Nombre del Proyecto", "Identificador del proyecto:", text=self.config.project_name
-        )
+        """
+        Muestra un cuadro de diálogo para que el usuario pueda renombrar
+        el proyecto.
+        """
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("Nombre del Proyecto")
+        dialog.setLabelText("Identificador del proyecto:")
+        dialog.setTextValue(self.config.project_name)
+        dialog.resize(600, dialog.sizeHint().height())
+
+        ok: int = dialog.exec()
+        name: str = dialog.textValue() if ok else ""
+
         if ok and name.strip():
             self.config.project_name = name.strip()
             self.config.mark_dirty()
@@ -6457,10 +6467,10 @@ class CROARMainWindow(QMainWindow):
             )
         else:
             text = "● Metadatos"
-            tooltip = "Sin metadatos asignados (faltan título o autor)"
+            tooltip = "Sin metadatos asignados (faltan título y autor)"
             style = (
-                "background-color: #451a1a; color: #fca5a5; "
-                "border: 1px solid #ef4444; border-radius: 5px; "
+                "background-color: #1e2128; color: #f8fafc; "
+                "border: 1px solid #374151; border-radius: 5px; "
                 "padding: 2px 8px; font-size: 11px; font-weight: 700;"
             )
 
