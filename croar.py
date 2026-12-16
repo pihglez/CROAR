@@ -19,8 +19,8 @@
 
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G. — Arquitecto"
-__version__="0.5.4"
-__date__   ="13/dic/2026"
+__version__="0.5.5"
+__date__   ="16/dic/2026"
 
 
 import io
@@ -158,6 +158,7 @@ import copy
 import subprocess
 import struct
 import platform
+import socket
 from dataclasses import dataclass, field
 from typing import List, Dict, Callable, Optional, Tuple, Any
 
@@ -6747,6 +6748,8 @@ class AboutDialog(QDialog):
         pyside_ver = cls._get_package_version("PySide6", globals().get("PySide6"))
         pypdf_ver = cls._get_package_version("pypdf", globals().get("pypdf"))
 
+        processor = platform.processor() or "No identificado"
+
         lines = [
             f"Aplicación       : CROAR v{__version__} ({__date__})",
             f"Sistema operativo: {platform.system()} {platform.release()} ({platform.machine()})",
@@ -6754,6 +6757,13 @@ class AboutDialog(QDialog):
             f"Modo ejecución   : {exec_mode}",
             f"PySide6 / Qt     : {pyside_ver}",
             f"pypdf            : {pypdf_ver}",
+            "",
+            f"Nombre del equipo: {platform.node()}",
+            f"Procesador       : {processor}",
+            f"Núcleos lógicos  : {os.cpu_count() or 'N/D'}",
+            f"Host             : {socket.gethostname()}",
+            f"Dirección IP     : {socket.gethostbyname(socket.gethostname())}",
+            "",
             f"Carpeta config.  : {cfg_dir}",
             f"Log ({log_state:10s}) : {log_file}",
             f"Proyecto activo  : {proj_json}",
