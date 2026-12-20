@@ -19,8 +19,8 @@
 
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G. — Arquitecto"
-__version__="0.5.6"
-__date__   ="19/dic/2026"
+__version__="0.6.0"
+__date__   ="20/dic/2026"
 
 
 import io
@@ -163,7 +163,16 @@ from dataclasses import dataclass, field
 from typing import List, Dict, Callable, Optional, Tuple, Any
 
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import Destination, NameObject, TextStringObject
+from pypdf.annotations import Link
+from pypdf.generic import (
+    Destination,
+    DictionaryObject,
+    NameObject,
+    TextStringObject,
+    ArrayObject,
+    FloatObject,
+    NullObject,
+)
 
 import PySide6
 from PySide6.QtCore import (Qt, QThread, Signal, QSize, QSizeF, QPoint, QUrl, QRectF,
@@ -540,7 +549,12 @@ def build_toc_pages_pdf_reader(
                 link_rects.append({
                     "toc_page_0based": p_idx,
                     "target_page_0based": blk["target_page_0based"],
-                    "rect_pt": (margin + blk["indent"], pdf_y1, margin + content_w, pdf_y2),
+                    "rect_pt": (
+                        float(margin + blk["indent"]),  # Needs to be float
+                        float(pdf_y1),                  # Needs to be float
+                        float(margin + content_w),      # Needs to be float
+                        float(pdf_y2),                  # Needs to be float
+                    ),
                 })
 
                 y += h_blk
@@ -2258,48 +2272,165 @@ class PDFCompilerWorker(QThread):
         writer: PdfWriter,
         link_rects: List[Dict[str, Any]],
         body_offset: int,
-    ) -> None:
+        toc_page_offset: int = 0,
+        body_height_pt: float = 841.89,
+    ) -> Tuple[int, int]:
         """
-        Previsión desactivada para pypdf 7.1.1: la serialización de /Annots sobre
-        páginas importadas desde QPdfWriter no persiste enlaces internos fiables.
-        Conserva la estructura normalizada de enlaces para un postprocesador externo.
+        Añade anotaciones internas de enlace sobre las páginas del índice ya insertadas
+        en `writer`, compensando `toc_page_offset` (portada) en origen y `body_offset`
+        (portada + páginas del TOC) en destino.
+
+        Devuelve `(creadas, fallidas)`.
         """
-        prepared_links: List[Dict[str, Any]] = []
+        if not link_rects:
+            return (0, 0)
+
         total_pages = len(writer.pages)
+        created = 0
+        failed = 0
+        self._pending_toc_links: List[Dict[str, Any]] = []
+
+        toc_offset = max(0, int(toc_page_offset))
+        dest_offset = max(0, int(body_offset))
 
         for item in link_rects:
-            toc_p = int(item["toc_page_0based"])
-            target_p = int(item["target_page_0based"]) + body_offset
-            if 0 <= toc_p < total_pages and 0 <= target_p < total_pages:
-                prepared_links.append({
-                    "toc_page_0based": toc_p,
-                    "target_page_0based": target_p,
-                    "rect_pt": item["rect_pt"],
+            toc_local_idx = int(item.get("toc_page_0based", 0))
+            final_toc_idx = toc_local_idx + toc_offset
+            if not (0 <= final_toc_idx < total_pages):
+                failed += 1
+                continue
+
+            raw_target = item.get("target_page_0based")
+            if raw_target is None:
+                failed += 1
+                continue
+            dest_page_idx = int(raw_target) + dest_offset
+            if not (0 <= dest_page_idx < total_pages):
+                failed += 1
+                continue
+
+            toc_page = writer.pages[final_toc_idx]
+            mbox = toc_page.mediabox
+            off_x = float(mbox.left)
+            off_y = float(mbox.bottom)
+
+            if "rect_pdf" in item and len(item["rect_pdf"]) == 4:
+                x0, y0, x1, y1 = [float(v) for v in item["rect_pdf"]]
+            else:
+                rect = item.get("rect_pt") or item.get("rect")
+                if not rect or len(rect) != 4:
+                    failed += 1
+                    continue
+                x0, y0, x1, y1 = [float(v) for v in rect]
+                if y1 < y0:
+                    page_h = float(mbox.height) if float(mbox.height) > 0 else float(body_height_pt)
+                    y0, y1 = page_h - y1, page_h - y0
+
+            rect_pdf = (
+                min(x0, x1) + off_x,
+                min(y0, y1) + off_y,
+                max(x0, x1) + off_x,
+                max(y0, y1) + off_y,
+            )
+            if (rect_pdf[2] - rect_pdf[0]) <= 0.5 or (rect_pdf[3] - rect_pdf[1]) <= 0.5:
+                failed += 1
+                continue
+
+            dest_page_ref = writer.pages[dest_page_idx].indirect_reference
+            if dest_page_ref is None:
+                self._pending_toc_links.append({
+                    "final_toc_idx": final_toc_idx,
+                    "dest_page_idx": dest_page_idx,
+                    "rect_pdf": rect_pdf,
+                    "error": "indirect_reference no disponible",
                 })
+                failed += 1
+                continue
 
-        self._pending_toc_links = prepared_links
-        # FIXME: Hay que incluir los hipervínculos internos de las páginas del índice (con pypdf 7.1.1, las pruebas no han sido satisfactorias).
-        LOGGER.info(
-            "Hipervínculos internos del índice diferidos a postproceso externo (%d entradas).",
-            len(prepared_links),
-        )
+            try:
+                link = Link(
+                    rect=rect_pdf,
+                    border=[0, 0, 0],
+                    target_page_index=dest_page_idx,
+                )
+                writer.add_annotation(page_number=final_toc_idx, annotation=link)
+                created += 1
+            except Exception as exc:
+                failed += 1
+                self._pending_toc_links.append({
+                    "final_toc_idx": final_toc_idx,
+                    "dest_page_idx": dest_page_idx,
+                    "rect_pdf": rect_pdf,
+                    "error": str(exc),
+                })
+                LOGGER.warning(
+                    "No se pudo crear enlace TOC en pág %s -> %s: %s",
+                    final_toc_idx,
+                    dest_page_idx,
+                    exc,
+                )
 
-    def _apply_toc_hyperlinks_postprocess(
-        self,
-        pdf_path: str,
-        links: List[Dict[str, Any]],
-    ) -> None:
+        return (created, failed)
+
+    def _apply_toc_hyperlinks_postprocess(self, writer: PdfWriter) -> int:
         """
-        Punto de extensión reservado para inyectar enlaces internos (p. ej. con
-        PyMuPDF/fitz o pikepdf) una vez escrito el PDF final en disco.
+        Reintenta materializar enlaces pendientes en `/Annots` de su página real
+        usando destino explícito `[page_ref /XYZ null null null]`.
         """
-        if not links:
-            return
-        LOGGER.debug(
-            "Postproceso de hipervínculos pendiente para '%s' (%d enlaces).",
-            pdf_path,
-            len(links),
-        )
+        pending = getattr(self, "_pending_toc_links", None) or []
+        if not pending:
+            return 0
+
+        recovered = 0
+        remaining: List[Dict[str, Any]] = []
+        total_pages = len(writer.pages)
+
+        for entry in pending:
+            toc_idx = entry.get("final_toc_idx")
+            dest_idx = entry.get("dest_page_idx")
+            rect_pdf = entry.get("rect_pdf")
+
+            if (
+                toc_idx is None
+                or dest_idx is None
+                or not rect_pdf
+                or not (0 <= toc_idx < total_pages)
+                or not (0 <= dest_idx < total_pages)
+            ):
+                continue
+
+            page = writer.pages[toc_idx]
+            dest_ref = writer.pages[dest_idx].indirect_reference
+            if dest_ref is None:
+                remaining.append(entry)
+                continue
+
+            annot_dict = DictionaryObject({
+                NameObject("/Type"): NameObject("/Annot"),
+                NameObject("/Subtype"): NameObject("/Link"),
+                NameObject("/Rect"): ArrayObject([FloatObject(v) for v in rect_pdf]),
+                NameObject("/Border"): ArrayObject([FloatObject(0), FloatObject(0), FloatObject(0)]),
+                NameObject("/Dest"): ArrayObject([
+                    dest_ref,
+                    NameObject("/XYZ"),
+                    NullObject(),
+                    NullObject(),
+                    NullObject(),
+                ]),
+            })
+            annot_ref = writer._add_object(annot_dict)
+
+            annots = page.get("/Annots")
+            if annots is None:
+                page[NameObject("/Annots")] = ArrayObject([annot_ref])
+            else:
+                annots_obj = annots.get_object()
+                annots_obj.append(annot_ref)
+
+            recovered += 1
+
+        self._pending_toc_links = remaining
+        return recovered
 
     def run(self):
         LOGGER.info("Inicio de compilación PDF (pypdf) -> '%s'", self.output_path)
@@ -2425,7 +2556,10 @@ class PDFCompilerWorker(QThread):
                 raise ValueError("El PDF resultante tiene 0 páginas. Revise los rangos seleccionados.")
 
             final_writer = PdfWriter()
+            cover_offset = 0
+            toc_page_offset = 0
             body_offset = 0
+            body_height_pt = float(body_writer.pages[0].mediabox.height)
             toc_link_rects: List[Dict[str, Any]] = []
 
             if include_cover_and_toc:
@@ -2433,6 +2567,7 @@ class PDFCompilerWorker(QThread):
                 first_body_page = body_writer.pages[0]
                 w_pt = float(first_body_page.mediabox.width)
                 h_pt = float(first_body_page.mediabox.height)
+                body_height_pt = h_pt
                 long_date = format_spanish_long_date()
                 cover_reader = build_project_cover_pdf_reader(
                     project_name=self.config.project_name,
@@ -2440,9 +2575,10 @@ class PDFCompilerWorker(QThread):
                     width_pt=w_pt,
                     height_pt=h_pt,
                 )
+                cover_offset = len(cover_reader.pages)  # normalmente 1
+                toc_page_offset = cover_offset
 
-                # Estimación inicial de páginas de índice (1 + portada = 2 de offset)
-                prelim_offset = 1 + 1
+                prelim_offset = cover_offset + 1
                 prelim_entries = [
                     {
                         "level": e["level"],
@@ -2454,7 +2590,7 @@ class PDFCompilerWorker(QThread):
                 ]
                 toc_reader, _ = build_toc_pages_pdf_reader(prelim_entries, w_pt, h_pt)
                 toc_pages_cnt = len(toc_reader.pages)
-                body_offset = 1 + toc_pages_cnt
+                body_offset = cover_offset + toc_pages_cnt
 
                 final_entries = [
                     {
@@ -2467,10 +2603,9 @@ class PDFCompilerWorker(QThread):
                 ]
                 toc_reader, toc_link_rects = build_toc_pages_pdf_reader(final_entries, w_pt, h_pt)
 
-                # Recalcular si el número de páginas del índice cambió por el ancho del dígito
                 if len(toc_reader.pages) != toc_pages_cnt:
                     toc_pages_cnt = len(toc_reader.pages)
-                    body_offset = 1 + toc_pages_cnt
+                    body_offset = cover_offset + toc_pages_cnt
                     final_entries = [
                         {
                             "level": e["level"],
@@ -2490,7 +2625,6 @@ class PDFCompilerWorker(QThread):
             for bp in body_writer.pages:
                 final_writer.add_page(bp)
 
-            # Reconstruir marcadores con el desplazamiento final
             section_outlines: Dict[str, Any] = {}
             for rec in outline_records:
                 sec = rec["section"]
@@ -2535,28 +2669,36 @@ class PDFCompilerWorker(QThread):
                 except Exception as att_exc:
                     LOGGER.warning("No se pudo adjuntar '%s' al PDF: %s", adj_path.name, att_exc)
 
+            self.progress_updated.emit(95, "Escribiendo metadatos y guardando PDF...")
+            final_writer.add_metadata(self._build_metadata_dict())
+
             if self.config.add_page_numbers:
                 self.progress_updated.emit(90, "Numerando páginas del PDF...")
                 self._stamp_page_numbers(final_writer)
 
             if include_cover_and_toc and toc_link_rects:
-                self._add_internal_link_annotations(final_writer, toc_link_rects, body_offset)
+                created, failed = self._add_internal_link_annotations(
+                    writer=final_writer,
+                    link_rects=toc_link_rects,
+                    body_offset=body_offset,
+                    toc_page_offset=toc_page_offset,
+                    body_height_pt=body_height_pt,
+                )
+                recovered = self._apply_toc_hyperlinks_postprocess(final_writer)
+                LOGGER.info(
+                    "Enlaces TOC: %d creados, %d pendientes iniciales, %d recuperados.",
+                    created,
+                    failed,
+                    recovered,
+                )
 
             total_compiled_pages = len(final_writer.pages)
-            self.progress_updated.emit(95, "Escribiendo metadatos y guardando PDF...")
-            final_writer.add_metadata(self._build_metadata_dict())
 
             with open(self.output_path, "wb") as out_f:
                 final_writer.write(out_f)
 
             final_writer.close()
             body_writer.close()
-
-            if include_cover_and_toc and getattr(self, "_pending_toc_links", None):
-                self._apply_toc_hyperlinks_postprocess(
-                    self.output_path,
-                    self._pending_toc_links,
-                )
 
             LOGGER.info(
                 "Compilación completada con éxito: %d páginas en '%s'",
