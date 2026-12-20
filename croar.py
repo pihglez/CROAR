@@ -19,7 +19,7 @@
 
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G. — Arquitecto"
-__version__="0.6.0"
+__version__="0.6.1"
 __date__   ="20/dic/2026"
 
 
@@ -2952,6 +2952,7 @@ class UserConfigManager:
 
     def open_config_folder(self) -> bool:
         """Crea la carpeta si no existe y la abre en el explorador del sistema."""
+        # TODO: extrae _open_path_with_system(path: Path) y _open_folder_with_system(folder: Path) para reutilizar la misma lógica que ya tienes en _action_open_with_system y open_config_folder, evitando duplicar fallbacks en Windows/macOS/Linux.
         self.ensure_initialized()
         if not self.config_dir.exists():
             return False
@@ -6870,6 +6871,29 @@ class CROARMainWindow(QMainWindow):
         self.progress_bar.setValue(percent)
         self.status_bar.showMessage(message)
 
+    def _open_local_url_with_fallback(self, target_path: Path, *, is_folder: bool = False) -> bool:
+        """Abre un archivo o carpeta con la aplicación/explorador por defecto (multiplataforma)."""
+        resolved = target_path.resolve()
+        if not resolved.exists():
+            return False
+
+        if QDesktopServices.openUrl(QUrl.fromLocalFile(str(resolved))):
+            return True
+
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(str(resolved))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                cmd = ["open", str(resolved)]
+                subprocess.run(cmd, check=False)
+            else:
+                cmd = ["xdg-open", str(resolved if is_folder else resolved.parent)]
+                subprocess.run(cmd, check=False)
+            return True
+        except Exception as exc:
+            LOGGER.warning("No se pudo abrir '%s' con el sistema: %s", resolved, exc)
+            return False
+
     def _on_compile_finished(self, success: bool, info: str, page_count: int):
         self.btn_compile.setEnabled(True)
         self.progress_bar.setVisible(False)
@@ -6891,15 +6915,42 @@ class CROARMainWindow(QMainWindow):
             self.status_bar.showMessage(
                 f"Compilación exitosa (#{active_phase.compilation_count} en {stamp}): {info} ({page_count} páginas)."
             )
-            QMessageBox.information(
-                self,
-                "Fase Compilada",
+
+            out_file = Path(info)
+            msg = QMessageBox(self)
+            msg.setIcon(QMessageBox.Icon.Information)
+            msg.setWindowTitle("Fase Compilada")
+            msg.setText(
                 f"La fase se ha compilado correctamente.\n\n"
-                f"Archivo: {info}\n"
+                f"Archivo: {out_file}\n"
                 f"Total páginas: {page_count}\n"
                 f"Compilaciones de fase: {active_phase.compilation_count}\n"
                 f"Última generación: {stamp}"
             )
+            btn_open_file = msg.addButton("Abrir archivo", QMessageBox.ButtonRole.ActionRole)
+            btn_open_folder = msg.addButton("Abrir carpeta", QMessageBox.ButtonRole.ActionRole)
+            btn_accept = msg.addButton("Aceptar", QMessageBox.ButtonRole.AcceptRole)
+            msg.setDefaultButton(btn_accept)
+            msg.setEscapeButton(btn_accept)
+            msg.exec()
+
+            clicked = msg.clickedButton()
+            if clicked == btn_open_file:
+                if not self._open_local_url_with_fallback(out_file, is_folder=False):
+                    QMessageBox.warning(
+                        self,
+                        "No se pudo abrir el archivo",
+                        f"No se encontró o no se pudo abrir:\n{out_file}",
+                    )
+            elif clicked == btn_open_folder:
+                folder = out_file.parent if out_file.parent.exists() else out_file
+                if not self._open_local_url_with_fallback(folder, is_folder=True):
+                    QMessageBox.warning(
+                        self,
+                        "No se pudo abrir la carpeta",
+                        f"No se pudo abrir la carpeta:\n{folder}",
+                    )
+
             self.config.mark_dirty()
         else:
             self.status_bar.showMessage(f"Error en la compilación. Revise {self.log_path.name}")
