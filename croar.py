@@ -19,8 +19,8 @@
 
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G. — Arquitecto"
-__version__="0.5.5"
-__date__   ="16/dic/2026"
+__version__="0.5.6"
+__date__   ="19/dic/2026"
 
 
 import io
@@ -166,7 +166,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import Destination, NameObject, TextStringObject
 
 import PySide6
-from PySide6.QtCore import (Qt, QThread, Signal, QSize, QPoint, QUrl, QRectF,
+from PySide6.QtCore import (Qt, QThread, Signal, QSize, QSizeF, QPoint, QUrl, QRectF,
     QMarginsF, QByteArray, QStandardPaths, QResource, )
 from PySide6.QtGui import (
     QAction, QKeySequence, QDesktopServices, QIcon, QPixmap,
@@ -186,6 +186,14 @@ from PySide6.QtWidgets import (
 # ==============================================================================
 # 1. UTILIDADES, PARSEO DE RANGOS, ICONOS Y GENERACIÓN DE PÁGINAS PDF (QT)
 # ==============================================================================
+
+MARGIN_CM = 2.5
+MARGIN_PT = MARGIN_CM * 72.0 / 2.54  # ~70.866 pt
+
+_SPANISH_MONTHS = (
+    "enero", "febrero", "marzo", "abril", "mayo", "junio",
+    "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+)
 
 def parse_page_ranges(range_str: str, max_pages: int) -> List[int]:
     """
@@ -247,35 +255,33 @@ def sanitize_section_key(raw_name: str) -> str:
 def _render_qt_pdf_to_reader(
     width_pt: float,
     height_pt: float,
-    draw_fn
+    draw_callback,
 ) -> PdfReader:
     """
-    Renderiza una página PDF en memoria con QPdfWriter (dimensiones en puntos PDF: 1 pt = 1/72 in)
-    y devuelve un PdfReader listo para insertar o fusionar con pypdf.
+    Renderiza una página PDF en memoria mediante QPdfWriter + QPainter
+    respetando exactamente el tamaño en puntos (convertido a QSizeF en mm).
     """
     import tempfile
-    buf = io.BytesIO()
+
+    width_mm = float(width_pt) * 25.4 / 72.0
+    height_mm = float(height_pt) * 25.4 / 72.0
+    page_size = QPageSize(QSizeF(width_mm, height_mm), QPageSize.Unit.Millimeter)
+
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
         tmp_path = Path(tmp.name)
 
     try:
-        width_mm = float(width_pt) * 25.4 / 72.0
-        height_mm = float(height_pt) * 25.4 / 72.0
-        page_size = QPageSize(QSize(int(round(width_mm)), int(round(height_mm))), QPageSize.Unit.Millimeter)
-
         writer = QPdfWriter(str(tmp_path))
         writer.setPageSize(page_size)
-        writer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
+        writer.setPageMargins(QMarginsF(0.0, 0.0, 0.0, 0.0), QPageLayout.Unit.Millimeter)
         writer.setResolution(72)
 
         painter = QPainter(writer)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        draw_fn(painter, float(width_pt), float(height_pt))
+        draw_callback(painter, float(width_pt), float(height_pt))
         painter.end()
 
-        data = tmp_path.read_bytes()
-        buf.write(data)
-        buf.seek(0)
+        buf = io.BytesIO(tmp_path.read_bytes())
         return PdfReader(buf)
     finally:
         try:
@@ -348,6 +354,205 @@ def build_page_number_overlay_reader(
 
     return _render_qt_pdf_to_reader(width_pt, height_pt, _draw)
 
+def format_spanish_long_date(dt=None) -> str:
+    """Devuelve la fecha en formato largo en español, p. ej. '10 de octubre de 2026'."""
+    from datetime import datetime
+    ref = dt or datetime.now()
+    month_name = _SPANISH_MONTHS[ref.month - 1]
+    return f"{ref.day} de {month_name} de {ref.year}"
+
+
+def build_project_cover_pdf_reader(
+    project_name: str,
+    date_long_str: str,
+    width_pt: float = 595.28,
+    height_pt: float = 841.89,
+) -> PdfReader:
+    """
+    Genera la portada (página 1) con margen de 2,5 cm en todo el perímetro
+    y textos alineados abajo a la derecha: proyecto (Arial 24 pt) y fecha (Arial 10 pt cursiva).
+    """
+    def _draw(painter: QPainter, w: float, h: float):
+        margin = MARGIN_PT
+        box_w = max(50.0, w - 2.0 * margin)
+        box_h = max(50.0, h - 2.0 * margin)
+
+        f_date = QFont("Arial", 10)
+        f_date.setItalic(True)
+        painter.setFont(f_date)
+        painter.setPen(QColor("#334155"))
+        date_rect = QRectF(margin, h - margin - 24.0, box_w, 24.0)
+        painter.drawText(
+            date_rect,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+            date_long_str,
+        )
+
+        f_proj = QFont("Arial", 24)
+        f_proj.setBold(False)
+        painter.setFont(f_proj)
+        painter.setPen(QColor("#0f172a"))
+        proj_rect = QRectF(margin, margin, box_w, h - 2.0 * margin - 32.0)
+        painter.drawText(
+            proj_rect,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom | Qt.TextFlag.TextWordWrap,
+            project_name,
+        )
+
+    return _render_qt_pdf_to_reader(width_pt, height_pt, _draw)
+
+
+def build_toc_pages_pdf_reader(
+    entries: List[Dict[str, Any]],
+    width_pt: float = 595.28,
+    height_pt: float = 841.89,
+) -> Tuple[PdfReader, List[Dict[str, Any]]]:
+    """
+    Renderiza una o varias páginas de 'Índice de contenido' con margen de 2,5 cm,
+    entradas multilínea, línea separadora ajustada al ancho útil, números de página
+    alineados a la derecha y metadatos de rectángulo/destino para un futuro
+    postprocesador de hipervínculos.
+    """
+    import tempfile
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QFontMetrics
+
+    margin = MARGIN_PT
+    content_w = max(120.0, width_pt - 2.0 * margin)
+    page_num_col_w = 56.0
+    gap_w = 12.0
+    indent_step = 18.0
+
+    f_header = QFont("Arial", 12)
+    f_header.setBold(True)
+    fm_header = QFontMetrics(f_header)
+
+    f_chapter = QFont("Arial", 10)
+    f_chapter.setBold(True)
+    fm_chapter = QFontMetrics(f_chapter)
+
+    f_doc = QFont("Arial", 9.5)
+    fm_doc = QFontMetrics(f_doc)
+
+    f_page = QFont("Arial", 9.5)
+    fm_page = QFontMetrics(f_page)
+
+    header_h = fm_header.height() + 18.0
+    top_y = margin
+    bottom_y = height_pt - margin
+
+    prepared: List[Dict[str, Any]] = []
+    for entry in entries:
+        level = int(entry.get("level", 0))
+        indent = indent_step * level
+        text_w = max(40.0, content_w - indent - page_num_col_w - gap_w)
+        font = f_chapter if level == 0 else f_doc
+        fm = fm_chapter if level == 0 else fm_doc
+        title = str(entry.get("title", "") or "")
+        page_label = str(entry.get("page_label", "") or "")
+
+        text_rect = fm.boundingRect(
+            QRectF(0.0, 0.0, text_w, 10000.0).toRect(),
+            Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap,
+            title,
+        )
+        block_h = max(float(fm.height()), float(text_rect.height())) + (6.0 if level == 0 else 3.0)
+        prepared.append({
+            "level": level,
+            "indent": indent,
+            "text_w": text_w,
+            "font": font,
+            "title": title,
+            "page_label": page_label,
+            "block_h": block_h,
+            "target_page_0based": int(entry["target_page_0based"]),
+        })
+
+    pages_blocks: List[List[Dict[str, Any]]] = [[]]
+    cur_y = top_y + header_h
+    for blk in prepared:
+        if pages_blocks[-1] and (cur_y + blk["block_h"] > bottom_y):
+            pages_blocks.append([])
+            cur_y = top_y + header_h
+        pages_blocks[-1].append(blk)
+        cur_y += blk["block_h"]
+
+    link_rects: List[Dict[str, Any]] = []
+    width_mm = float(width_pt) * 25.4 / 72.0
+    height_mm = float(height_pt) * 25.4 / 72.0
+    page_size = QPageSize(QSizeF(width_mm, height_mm), QPageSize.Unit.Millimeter)
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+
+    try:
+        writer = QPdfWriter(str(tmp_path))
+        writer.setPageSize(page_size)
+        writer.setPageMargins(QMarginsF(0.0, 0.0, 0.0, 0.0), QPageLayout.Unit.Millimeter)
+        writer.setResolution(72)
+
+        painter = QPainter(writer)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        for p_idx, blocks in enumerate(pages_blocks):
+            if p_idx > 0:
+                writer.newPage()
+
+            painter.setFont(f_header)
+            painter.setPen(QColor("#0f172a"))
+            painter.drawText(
+                QRectF(margin, top_y, content_w, fm_header.height() + 4.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                "Índice de contenido",
+            )
+
+            rule_y = top_y + fm_header.height() + 8.0
+            painter.setPen(QPen(QColor("#94a3b8"), 0.8))
+            painter.drawLine(
+                QPointF(margin, rule_y),
+                QPointF(margin + content_w, rule_y),
+            )
+
+            y = top_y + header_h
+            for blk in blocks:
+                x_text = margin + blk["indent"]
+                x_page = margin + content_w - page_num_col_w
+                h_blk = blk["block_h"]
+
+                painter.setFont(blk["font"])
+                painter.setPen(QColor("#0f172a" if blk["level"] == 0 else "#1e293b"))
+                painter.drawText(
+                    QRectF(x_text, y, blk["text_w"], h_blk),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                    blk["title"],
+                )
+
+                painter.setFont(f_page)
+                painter.setPen(QColor("#0f172a" if blk["level"] == 0 else "#334155"))
+                painter.drawText(
+                    QRectF(x_page, y, page_num_col_w, fm_page.height() + 2.0),
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
+                    blk["page_label"],
+                )
+
+                pdf_y1 = max(margin, height_pt - (y + h_blk))
+                pdf_y2 = min(height_pt - margin, height_pt - y)
+                link_rects.append({
+                    "toc_page_0based": p_idx,
+                    "target_page_0based": blk["target_page_0based"],
+                    "rect_pt": (margin + blk["indent"], pdf_y1, margin + content_w, pdf_y2),
+                })
+
+                y += h_blk
+
+        painter.end()
+        buf = io.BytesIO(tmp_path.read_bytes())
+        return PdfReader(buf), link_rects
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 # ==============================================================================
 # 2. CAPA DE DATOS Y CONFIGURACIÓN MULTIFASE (ProjectConfig & PhaseCompilation)
@@ -542,6 +747,7 @@ class PhaseCompilation:
     add_imported_bookmarks: bool = True
     add_section_covers: bool = False
     add_page_numbers: bool = False
+    add_cover_and_toc: bool = False
     pdf_metadata: PdfMetadataConfig = field(default_factory=PdfMetadataConfig)
 
     def ensure_initialized(self, sections: List[str], attachments_key: str = "adjuntos") -> None:
@@ -567,6 +773,7 @@ class PhaseCompilation:
                 "marcadores_importados": self.add_imported_bookmarks,
                 "portadas_capitulo": self.add_section_covers,
                 "numeracion_paginas": self.add_page_numbers,
+                "portada_e_indice": self.add_cover_and_toc,
                 "metadatos": self.pdf_metadata.to_dict(),
             },
             "documentos": {
@@ -976,6 +1183,14 @@ class ProjectConfig:
     @add_page_numbers.setter
     def add_page_numbers(self, value: bool) -> None:
         self.get_active_phase().add_page_numbers = value
+
+    @property
+    def add_cover_and_toc(self) -> bool:
+        return bool(getattr(self.get_active_phase(), "add_cover_and_toc", False))
+
+    @add_cover_and_toc.setter
+    def add_cover_and_toc(self, value: bool) -> None:
+        self.get_active_phase().add_cover_and_toc = bool(value)
 
     @property
     def pdf_metadata(self) -> PdfMetadataConfig:
@@ -1478,6 +1693,7 @@ class ProjectConfig:
                 "portadas_capitulo": active.add_section_covers,
                 "numeracion_paginas": active.add_page_numbers,
                 "metadatos": active.pdf_metadata.to_dict(),
+                "portada_e_indice": active.add_cover_and_toc,
             },
             "documentos": {
                 sec: [item.to_dict() for item in items]
@@ -1607,6 +1823,7 @@ class ProjectConfig:
                     add_section_covers=opts.get("portadas_capitulo", False),
                     add_page_numbers=opts.get("numeracion_paginas", False),
                     pdf_metadata=PdfMetadataConfig.from_dict(opts.get("metadatos")),
+                    add_cover_and_toc=bool(opts.get("portada_e_indice", False)),
                 )
 
                 predef_for_phase = self.get_predefined_chapters_for_phase(p_key)
@@ -1650,6 +1867,7 @@ class ProjectConfig:
                 add_section_covers=opts.get("portadas_capitulo", False),
                 add_page_numbers=opts.get("numeracion_paginas", False),
                 pdf_metadata=PdfMetadataConfig.from_dict(opts.get("metadatos")),
+                add_cover_and_toc=bool(opts.get("portada_e_indice", False)),
             )
 
             predef_for_phase = self.get_predefined_chapters_for_phase(active_key)
@@ -1899,8 +2117,9 @@ class ProjectConfig:
 
 class PDFCompilerWorker(QThread):
     """
-    Hilo dedicado para unir los PDFs de compilación, generar portadas/numeración,
-    incrustar archivos adjuntos activos y construir el índice jerárquico.
+    Hilo dedicado para unir los PDFs de compilación, generar portada/índice
+    opcionales con hipervínculos, portadas/numeración, incrustar adjuntos y
+    construir el índice jerárquico.
     """
     progress_updated = Signal(int, str)
     compilation_finished = Signal(bool, str, int)
@@ -1955,7 +2174,8 @@ class PDFCompilerWorker(QThread):
         writer: PdfWriter,
         nodes: List[Dict[str, Any]],
         page_map: Dict[int, int],
-        parent_outline: Any
+        parent_outline: Any,
+        page_offset: int = 0,
     ) -> None:
         for node in nodes:
             src_p = node.get("page_0based")
@@ -1963,20 +2183,19 @@ class PDFCompilerWorker(QThread):
             children = node.get("children", [])
 
             if src_p is not None and src_p in page_map:
-                target_p = page_map[src_p]
+                target_p = page_map[src_p] + page_offset
                 created_node = writer.add_outline_item(
                     title=title,
                     page_number=target_p,
                     parent=parent_outline
                 )
                 if children:
-                    self._add_imported_nodes(writer, children, page_map, created_node)
+                    self._add_imported_nodes(writer, children, page_map, created_node, page_offset)
             else:
                 if children:
-                    self._add_imported_nodes(writer, children, page_map, parent_outline)
+                    self._add_imported_nodes(writer, children, page_map, parent_outline, page_offset)
 
     def _apply_attachment_description(self, writer: PdfWriter, filename: str, description: str) -> None:
-        """Intenta asignar /Desc al archivo embebido correspondiente si la estructura de pypdf lo permite."""
         desc_clean = (description or "").strip()
         if not desc_clean:
             return
@@ -2004,7 +2223,6 @@ class PDFCompilerWorker(QThread):
             LOGGER.debug("No se pudo establecer /Desc para adjunto '%s': %s", filename, desc_exc)
 
     def _stamp_page_numbers(self, writer: PdfWriter) -> None:
-        """Añade 'Página X de Y' en el pie de cada página compilada."""
         total = len(writer.pages)
         if total <= 0:
             return
@@ -2035,13 +2253,62 @@ class PDFCompilerWorker(QThread):
             out["/Keywords"] = meta.keywords.strip()
         return out
 
+    def _add_internal_link_annotations(
+        self,
+        writer: PdfWriter,
+        link_rects: List[Dict[str, Any]],
+        body_offset: int,
+    ) -> None:
+        """
+        Previsión desactivada para pypdf 7.1.1: la serialización de /Annots sobre
+        páginas importadas desde QPdfWriter no persiste enlaces internos fiables.
+        Conserva la estructura normalizada de enlaces para un postprocesador externo.
+        """
+        prepared_links: List[Dict[str, Any]] = []
+        total_pages = len(writer.pages)
+
+        for item in link_rects:
+            toc_p = int(item["toc_page_0based"])
+            target_p = int(item["target_page_0based"]) + body_offset
+            if 0 <= toc_p < total_pages and 0 <= target_p < total_pages:
+                prepared_links.append({
+                    "toc_page_0based": toc_p,
+                    "target_page_0based": target_p,
+                    "rect_pt": item["rect_pt"],
+                })
+
+        self._pending_toc_links = prepared_links
+        # FIXME: Hay que incluir los hipervínculos internos de las páginas del índice (con pypdf 7.1.1, las pruebas no han sido satisfactorias).
+        LOGGER.info(
+            "Hipervínculos internos del índice diferidos a postproceso externo (%d entradas).",
+            len(prepared_links),
+        )
+
+    def _apply_toc_hyperlinks_postprocess(
+        self,
+        pdf_path: str,
+        links: List[Dict[str, Any]],
+    ) -> None:
+        """
+        Punto de extensión reservado para inyectar enlaces internos (p. ej. con
+        PyMuPDF/fitz o pikepdf) una vez escrito el PDF final en disco.
+        """
+        if not links:
+            return
+        LOGGER.debug(
+            "Postproceso de hipervínculos pendiente para '%s' (%d enlaces).",
+            pdf_path,
+            len(links),
+        )
+
     def run(self):
         LOGGER.info("Inicio de compilación PDF (pypdf) -> '%s'", self.output_path)
-        writer = PdfWriter()
+        body_writer = PdfWriter()
         current_page_0based = 0
-        section_outlines: Dict[str, Any] = {}
+        section_start_pages: Dict[str, int] = {}
         sections_with_cover: set = set()
         phase_title = self.config.get_active_phase().phase_title
+        include_cover_and_toc = bool(getattr(self.config, "add_cover_and_toc", False))
 
         tasks: List[Tuple[str, DocumentItem]] = []
         for sec, items in self.config.documentos.items():
@@ -2057,17 +2324,15 @@ class PDFCompilerWorker(QThread):
             return
 
         total_steps = len(tasks)
+        outline_records: List[Dict[str, Any]] = []
+        toc_entries_raw: List[Dict[str, Any]] = []
 
         try:
             for idx, (section, item) in enumerate(tasks, start=1):
                 file_name = Path(item.file_path).name
                 sec_label = self.config.get_section_label(section)
-                LOGGER.debug(
-                    "Paso %d/%d | Fase='%s' | Sección='%s' | Archivo='%s' | Rango='%s' | GenBM=%s",
-                    idx, total_steps, phase_title, section, item.file_path, item.page_range, item.generate_bookmarks
-                )
                 self.progress_updated.emit(
-                    int(((idx - 1) / total_steps) * 100),
+                    int(((idx - 1) / total_steps) * 80),
                     f"Procesando [{phase_title} - {sec_label}]: {file_name}..."
                 )
 
@@ -2085,7 +2350,6 @@ class PDFCompilerWorker(QThread):
 
                 max_p = len(reader.pages)
                 if max_p == 0:
-                    LOGGER.warning("Archivo vacío omitido: '%s'", item.file_path)
                     continue
 
                 page_indices = parse_page_ranges(item.page_range, max_p)
@@ -2103,10 +2367,10 @@ class PDFCompilerWorker(QThread):
                         phase_title=phase_title,
                         section_label=sec_label,
                         width_pt=w_pt,
-                        height_pt=h_pt
+                        height_pt=h_pt,
                     )
                     if len(cover_reader.pages) > 0:
-                        writer.add_page(cover_reader.pages[0])
+                        body_writer.add_page(cover_reader.pages[0])
                         sections_with_cover.add(section)
                         current_page_0based += 1
 
@@ -2114,47 +2378,148 @@ class PDFCompilerWorker(QThread):
                 page_map: Dict[int, int] = {}
 
                 for p_idx in page_indices:
-                    writer.add_page(reader.pages[p_idx])
+                    body_writer.add_page(reader.pages[p_idx])
                     if p_idx not in page_map:
                         page_map[p_idx] = current_page_0based
                     current_page_0based += 1
 
-                sec_outline = None
-                if self.config.add_section_cover_bookmarks:
-                    if section not in section_outlines:
-                        section_outlines[section] = writer.add_outline_item(
-                            title=sec_label,
-                            page_number=section_bookmark_page_0based
-                        )
-                    sec_outline = section_outlines[section]
+                if section not in section_start_pages:
+                    section_start_pages[section] = section_bookmark_page_0based
+                    toc_entries_raw.append({
+                        "level": 0,
+                        "section": section,
+                        "title": sec_label,
+                        "target_0based": section_bookmark_page_0based,
+                    })
 
                 doc_creates_own_bookmark = (
                     self.config.add_file_bookmarks and item.generate_bookmarks
                 )
+                doc_title = item.bookmark_title.strip() or Path(item.file_path).stem
 
                 if doc_creates_own_bookmark:
-                    title = item.bookmark_title.strip() or Path(item.file_path).stem
-                    effective_parent = writer.add_outline_item(
-                        title=title,
-                        page_number=doc_start_page_0based,
-                        parent=sec_outline
+                    toc_entries_raw.append({
+                        "level": 1,
+                        "section": section,
+                        "title": doc_title,
+                        "target_0based": doc_start_page_0based,
+                    })
+
+                imported_nodes = (
+                    self._extract_outline_tree(reader)
+                    if self.config.add_imported_bookmarks
+                    else []
+                )
+                outline_records.append({
+                    "section": section,
+                    "sec_label": sec_label,
+                    "sec_page_0based": section_bookmark_page_0based,
+                    "doc_creates_own_bookmark": doc_creates_own_bookmark,
+                    "doc_title": doc_title,
+                    "doc_page_0based": doc_start_page_0based,
+                    "imported_nodes": imported_nodes,
+                    "page_map": page_map,
+                })
+
+            if len(body_writer.pages) == 0:
+                raise ValueError("El PDF resultante tiene 0 páginas. Revise los rangos seleccionados.")
+
+            final_writer = PdfWriter()
+            body_offset = 0
+            toc_link_rects: List[Dict[str, Any]] = []
+
+            if include_cover_and_toc:
+                self.progress_updated.emit(84, "Generando portada e índice numerado...")
+                first_body_page = body_writer.pages[0]
+                w_pt = float(first_body_page.mediabox.width)
+                h_pt = float(first_body_page.mediabox.height)
+                long_date = format_spanish_long_date()
+                cover_reader = build_project_cover_pdf_reader(
+                    project_name=self.config.project_name,
+                    date_long_str=long_date,
+                    width_pt=w_pt,
+                    height_pt=h_pt,
+                )
+
+                # Estimación inicial de páginas de índice (1 + portada = 2 de offset)
+                prelim_offset = 1 + 1
+                prelim_entries = [
+                    {
+                        "level": e["level"],
+                        "title": e["title"],
+                        "page_label": str(e["target_0based"] + prelim_offset + 1),
+                        "target_page_0based": e["target_0based"],
+                    }
+                    for e in toc_entries_raw
+                ]
+                toc_reader, _ = build_toc_pages_pdf_reader(prelim_entries, w_pt, h_pt)
+                toc_pages_cnt = len(toc_reader.pages)
+                body_offset = 1 + toc_pages_cnt
+
+                final_entries = [
+                    {
+                        "level": e["level"],
+                        "title": e["title"],
+                        "page_label": str(e["target_0based"] + body_offset + 1),
+                        "target_page_0based": e["target_0based"],
+                    }
+                    for e in toc_entries_raw
+                ]
+                toc_reader, toc_link_rects = build_toc_pages_pdf_reader(final_entries, w_pt, h_pt)
+
+                # Recalcular si el número de páginas del índice cambió por el ancho del dígito
+                if len(toc_reader.pages) != toc_pages_cnt:
+                    toc_pages_cnt = len(toc_reader.pages)
+                    body_offset = 1 + toc_pages_cnt
+                    final_entries = [
+                        {
+                            "level": e["level"],
+                            "title": e["title"],
+                            "page_label": str(e["target_0based"] + body_offset + 1),
+                            "target_page_0based": e["target_0based"],
+                        }
+                        for e in toc_entries_raw
+                    ]
+                    toc_reader, toc_link_rects = build_toc_pages_pdf_reader(final_entries, w_pt, h_pt)
+
+                for cp in cover_reader.pages:
+                    final_writer.add_page(cp)
+                for tp in toc_reader.pages:
+                    final_writer.add_page(tp)
+
+            for bp in body_writer.pages:
+                final_writer.add_page(bp)
+
+            # Reconstruir marcadores con el desplazamiento final
+            section_outlines: Dict[str, Any] = {}
+            for rec in outline_records:
+                sec = rec["section"]
+                sec_outline = None
+                if self.config.add_section_cover_bookmarks:
+                    if sec not in section_outlines:
+                        section_outlines[sec] = final_writer.add_outline_item(
+                            title=rec["sec_label"],
+                            page_number=rec["sec_page_0based"] + body_offset,
+                        )
+                    sec_outline = section_outlines[sec]
+
+                if rec["doc_creates_own_bookmark"]:
+                    effective_parent = final_writer.add_outline_item(
+                        title=rec["doc_title"],
+                        page_number=rec["doc_page_0based"] + body_offset,
+                        parent=sec_outline,
                     )
                 else:
                     effective_parent = sec_outline
-                    LOGGER.debug(
-                        "Documento '%s' sin marcador propio: marcadores hijos ascienden al nivel superior.",
-                        file_name
-                    )
 
-                if self.config.add_imported_bookmarks:
-                    imported_nodes = self._extract_outline_tree(reader)
-                    if imported_nodes:
-                        self._add_imported_nodes(
-                            writer=writer,
-                            nodes=imported_nodes,
-                            page_map=page_map,
-                            parent_outline=effective_parent
-                        )
+                if rec["imported_nodes"]:
+                    self._add_imported_nodes(
+                        writer=final_writer,
+                        nodes=rec["imported_nodes"],
+                        page_map=rec["page_map"],
+                        parent_outline=effective_parent,
+                        page_offset=body_offset,
+                    )
 
             adj_items = self.config.documentos.get(self.config.ATTACHMENTS_SECTION, [])
             for adj in adj_items:
@@ -2165,41 +2530,50 @@ class PDFCompilerWorker(QThread):
                     raise FileNotFoundError(f"Adjunto no encontrado:\n{adj.file_path}")
                 try:
                     raw_bytes = adj_path.read_bytes()
-                    writer.add_attachment(adj_path.name, raw_bytes)
-                    self._apply_attachment_description(writer, adj_path.name, adj.description)
+                    final_writer.add_attachment(adj_path.name, raw_bytes)
+                    self._apply_attachment_description(final_writer, adj_path.name, adj.description)
                 except Exception as att_exc:
                     LOGGER.warning("No se pudo adjuntar '%s' al PDF: %s", adj_path.name, att_exc)
 
             if self.config.add_page_numbers:
                 self.progress_updated.emit(90, "Numerando páginas del PDF...")
-                self._stamp_page_numbers(writer)
+                self._stamp_page_numbers(final_writer)
 
-            total_compiled_pages = len(writer.pages)
-            if total_compiled_pages == 0:
-                raise ValueError("El PDF resultante tiene 0 páginas. Revise los rangos seleccionados.")
+            if include_cover_and_toc and toc_link_rects:
+                self._add_internal_link_annotations(final_writer, toc_link_rects, body_offset)
 
+            total_compiled_pages = len(final_writer.pages)
             self.progress_updated.emit(95, "Escribiendo metadatos y guardando PDF...")
-            writer.add_metadata(self._build_metadata_dict())
+            final_writer.add_metadata(self._build_metadata_dict())
 
             with open(self.output_path, "wb") as out_f:
-                writer.write(out_f)
+                final_writer.write(out_f)
 
-            writer.close()
+            final_writer.close()
+            body_writer.close()
+
+            if include_cover_and_toc and getattr(self, "_pending_toc_links", None):
+                self._apply_toc_hyperlinks_postprocess(
+                    self.output_path,
+                    self._pending_toc_links,
+                )
 
             LOGGER.info(
                 "Compilación completada con éxito: %d páginas en '%s'",
                 total_compiled_pages,
-                self.output_path
+                self.output_path,
             )
             self.progress_updated.emit(100, "Compilación completada.")
             self.compilation_finished.emit(True, self.output_path, total_compiled_pages)
 
         except Exception as exc:
             LOGGER.error("Error durante la compilación PDF:\n%s", traceback.format_exc())
-            try:
-                writer.close()
-            except Exception:
-                pass
+            for w in (final_writer if "final_writer" in locals() else None, body_writer):
+                try:
+                    if w is not None:
+                        w.close()
+                except Exception:
+                    pass
             self.compilation_finished.emit(False, str(exc), 0)
 
 
@@ -4646,7 +5020,7 @@ class CROARMainWindow(QMainWindow):
         """
         menu = QMenu(self)
         bookmarks_menu = menu.addMenu("Marcadores")
-        act_sec = QAction("Marcadores por capítulo", bookmarks_menu)
+        act_sec = QAction("Marcadores por capítulo CTE", bookmarks_menu)
         act_sec.setCheckable(True)
         act_sec.setChecked(self.config.add_section_cover_bookmarks)
         act_sec.toggled.connect(self._on_toggle_section_bookmarks)
@@ -4665,10 +5039,10 @@ class CROARMainWindow(QMainWindow):
         bookmarks_menu.addAction(act_file)
         bookmarks_menu.addAction(act_imp)
 
-        act_index = QAction("Generar índice numerado", menu)
+        act_index = QAction("Generar portada e índice numerado", menu)
         act_index.setCheckable(True)
-        act_index.setChecked(False)
-        act_index.setEnabled(False)
+        act_index.setChecked(bool(getattr(self.config, "add_cover_and_toc", False)))
+        act_index.toggled.connect(self._on_toggle_cover_and_toc)
         menu.addAction(act_index)
 
         act_covers = QAction("Portadas por capítulo CTE", menu)
@@ -6451,6 +6825,12 @@ class CROARMainWindow(QMainWindow):
         self.lbl_metadata_indicator.setText(text)
         self.lbl_metadata_indicator.setToolTip(tooltip)
         self.lbl_metadata_indicator.setStyleSheet(style)
+
+    def _on_toggle_cover_and_toc(self, checked: bool):
+        self.config.mark_dirty()
+        self.config.add_cover_and_toc = bool(checked)
+        estado = "activada" if checked else "desactivada"
+        self.status_bar.showMessage(f"Portada e índice numerado {estado}.")
 
     def _on_toggle_allow_non_cte_chapters(self, checked: bool) -> None:
         self.config.allow_non_cte_chapters = bool(checked)
