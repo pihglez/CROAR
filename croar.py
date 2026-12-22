@@ -19,8 +19,8 @@
 
 __appname__="Compilador de pROyectos de ARquitectura"
 __author__ ="Pedro I. Hernández G. — Arquitecto"
-__version__="0.6.1"
-__date__   ="20/dic/2026"
+__version__="0.6.2"
+__date__   ="22/dic/2026"
 
 
 import io
@@ -301,44 +301,44 @@ def _render_qt_pdf_to_reader(
 
 def build_section_cover_pdf_reader(
     project_name: str,
-    phase_title: str,
-    section_label: str,
+    phase_title: str = "",
+    section_label: str = "",
     width_pt: float = 595.28,
-    height_pt: float = 841.89
+    height_pt: float = 841.89,
 ) -> PdfReader:
-    """Genera una portada separadora limpia para un capítulo CTE."""
+    """
+    Genera una portada separadora para un capítulo con margen de 2,5 cm y textos
+    alineados abajo a la derecha: capítulo (Arial 24 pt) y proyecto (Arial 10 pt cursiva).
+    """
+    _ = phase_title  # Reservado por compatibilidad de firma
+    chapter_text = (section_label or "").strip()
+    project_text = (project_name or "").strip()
+
     def _draw(painter: QPainter, w: float, h: float):
-        painter.setPen(QColor("#1e3a8a"))
-        painter.setBrush(QColor("#1e3a8a"))
-        painter.drawRect(QRectF(54, 120, w - 108, 4))
+        margin = MARGIN_PT
+        box_w = max(50.0, w - 2.0 * margin)
 
-        f_proj = QFont("Arial", 11)
-        f_proj.setBold(True)
+        f_proj = QFont("Arial", 10)
+        f_proj.setItalic(True)
         painter.setFont(f_proj)
-        painter.setPen(QColor("#475569"))
+        painter.setPen(QColor("#334155"))
+        proj_rect = QRectF(margin, h - margin - 24.0, box_w, 24.0)
         painter.drawText(
-            QRectF(54, 140, w - 108, 28),
-            Qt.AlignmentFlag.AlignLeft,
-            f"{project_name} — {phase_title}".upper()
+            proj_rect,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+            project_text,
         )
-
-        f_tag = QFont("Arial", 10)
-        painter.setFont(f_tag)
-        painter.setPen(QColor("#2563eb"))
-        painter.drawText(QRectF(54, h * 0.34, w - 108, 24), Qt.AlignmentFlag.AlignLeft, "CAPÍTULO / SECCIÓN")
 
         f_sec = QFont("Arial", 24)
-        f_sec.setBold(True)
+        f_sec.setBold(False)
         painter.setFont(f_sec)
         painter.setPen(QColor("#0f172a"))
+        sec_rect = QRectF(margin, margin, box_w, h - 2.0 * margin - 32.0)
         painter.drawText(
-            QRectF(54, h * 0.38, w - 108, 90),
-            Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap,
-            section_label
+            sec_rect,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom | Qt.TextFlag.TextWordWrap,
+            chapter_text,
         )
-
-        painter.setPen(QColor("#cbd5e1"))
-        painter.drawLine(54, int(h - 90), int(w - 54), int(h - 90))
 
     return _render_qt_pdf_to_reader(width_pt, height_pt, _draw)
 
@@ -2760,6 +2760,7 @@ class UserConfigManager:
                 "marcadores_seccion": True,
                 "marcadores_archivo": True,
                 "marcadores_importados": True,
+                "portada_e_indice": False,
                 "portadas_capitulo": False,
                 "numeracion_paginas": False,
             },
@@ -2952,7 +2953,6 @@ class UserConfigManager:
 
     def open_config_folder(self) -> bool:
         """Crea la carpeta si no existe y la abre en el explorador del sistema."""
-        # TODO: extrae _open_path_with_system(path: Path) y _open_folder_with_system(folder: Path) para reutilizar la misma lógica que ya tienes en _action_open_with_system y open_config_folder, evitando duplicar fallbacks en Windows/macOS/Linux.
         self.ensure_initialized()
         if not self.config_dir.exists():
             return False
@@ -5188,10 +5188,9 @@ class CROARMainWindow(QMainWindow):
         act_index.toggled.connect(self._on_toggle_cover_and_toc)
         menu.addAction(act_index)
 
-        act_covers = QAction("Portadas por capítulo CTE", menu)
+        act_covers = QAction("Portadas por capítulo", menu)
         act_covers.setCheckable(True)
-        act_covers.setChecked(False)
-        act_covers.setEnabled(False)
+        act_covers.setChecked(bool(getattr(self.config, "add_section_covers", False)))
         act_covers.toggled.connect(self._on_toggle_section_covers)
         menu.addAction(act_covers)
 
@@ -5343,16 +5342,28 @@ class CROARMainWindow(QMainWindow):
         self.status_bar.showMessage("Capítulos mínimos por fase actualizados.")
 
     def _on_toggle_section_bookmarks(self, checked: bool):
+        enabled = bool(checked)
         self.config.mark_dirty()
-        self.config.add_section_cover_bookmarks = checked
+        self.config.add_section_cover_bookmarks = enabled
+        self._save_user_app_config_values(marcadores_seccion=enabled)
+        estado = "activados" if enabled else "desactivados"
+        self.status_bar.showMessage(f"Marcadores por capítulo CTE {estado}.")
 
     def _on_toggle_file_bookmarks(self, checked: bool):
+        enabled = bool(checked)
         self.config.mark_dirty()
-        self.config.add_file_bookmarks = checked
+        self.config.add_file_bookmarks = enabled
+        self._save_user_app_config_values(marcadores_archivo=enabled)
+        estado = "activados" if enabled else "desactivados"
+        self.status_bar.showMessage(f"Marcadores por documento {estado}.")
 
     def _on_toggle_imported_bookmarks(self, checked: bool):
+        enabled = bool(checked)
         self.config.mark_dirty()
-        self.config.add_imported_bookmarks = checked
+        self.config.add_imported_bookmarks = enabled
+        self._save_user_app_config_values(marcadores_importados=enabled)
+        estado = "activados" if enabled else "desactivados"
+        self.status_bar.showMessage(f"Marcadores de PDFs importados {estado}.")
 
     def _get_main_toolbar(self) -> Optional[QToolBar]:
         if hasattr(self, "main_toolbar") and isinstance(self.main_toolbar, QToolBar):
@@ -5394,15 +5405,19 @@ class CROARMainWindow(QMainWindow):
             sb.showMessage(f"Barra principal {estado}.")
 
     def _on_toggle_section_covers(self, checked: bool):
+        enabled = bool(checked)
         self.config.mark_dirty()
-        self.config.add_section_covers = checked
-        estado = "activadas" if checked else "desactivadas"
-        self.status_bar.showMessage(f"Portadas por capítulo CTE {estado}.")
+        self.config.add_section_covers = enabled
+        self._save_user_app_config_values(portadas_capitulo=enabled)
+        estado = "activadas" if enabled else "desactivadas"
+        self.status_bar.showMessage(f"Portadas por capítulo {estado}.")
 
     def _on_toggle_page_numbers(self, checked: bool):
+        enabled = bool(checked)
         self.config.mark_dirty()
-        self.config.add_page_numbers = checked
-        estado = "activada" if checked else "desactivada"
+        self.config.add_page_numbers = enabled
+        self._save_user_app_config_values(numeracion_paginas=enabled)
+        estado = "activada" if enabled else "desactivada"
         self.status_bar.showMessage(f"Numeración de páginas {estado}.")
 
     def _action_edit_pdf_metadata(self):
@@ -7020,9 +7035,11 @@ class CROARMainWindow(QMainWindow):
         self.lbl_metadata_indicator.setStyleSheet(style)
 
     def _on_toggle_cover_and_toc(self, checked: bool):
+        enabled = bool(checked)
         self.config.mark_dirty()
-        self.config.add_cover_and_toc = bool(checked)
-        estado = "activada" if checked else "desactivada"
+        self.config.add_cover_and_toc = enabled
+        self._save_user_app_config_values(portada_e_indice=enabled)
+        estado = "activada" if enabled else "desactivada"
         self.status_bar.showMessage(f"Portada e índice numerado {estado}.")
 
     def _on_toggle_allow_non_cte_chapters(self, checked: bool) -> None:
@@ -7059,6 +7076,20 @@ class CROARMainWindow(QMainWindow):
                 self.config.copy_structure_on_new_phase = bool(comp["traer_estructura_al_crear_fase"])
             if "heredar_metadatos_fase_actual" in comp:
                 self.config.inherit_metadata_on_new_phase = bool(comp["heredar_metadatos_fase_actual"])
+        compil = app_cfg.get("compilacion", {})
+        if isinstance(compil, dict):
+            if "marcadores_seccion" in compil:
+                self.config.add_section_cover_bookmarks = bool(compil["marcadores_seccion"])
+            if "marcadores_archivo" in compil:
+                self.config.add_file_bookmarks = bool(compil["marcadores_archivo"])
+            if "marcadores_importados" in compil:
+                self.config.add_imported_bookmarks = bool(compil["marcadores_importados"])
+            if "portada_e_indice" in compil:
+                self.config.add_cover_and_toc = bool(compil["portada_e_indice"])
+            if "portadas_capitulo" in compil:
+                self.config.add_section_covers = bool(compil["portadas_capitulo"])
+            if "numeracion_paginas" in compil:
+                self.config.add_page_numbers = bool(compil["numeracion_paginas"])
         ui = app_cfg.get("interfaz", {})
         if isinstance(ui, dict):
             self._show_main_toolbar_pref = bool(ui.get("mostrar_barra_principal", False))
@@ -7072,12 +7103,19 @@ class CROARMainWindow(QMainWindow):
         mostrar_barra_principal: Optional[bool] = None,
         mostrar_barra_estado: Optional[bool] = None,
         activar_log: Optional[bool] = None,
+        marcadores_seccion: Optional[bool] = None,
+        marcadores_archivo: Optional[bool] = None,
+        marcadores_importados: Optional[bool] = None,
+        portada_e_indice: Optional[bool] = None,
+        portadas_capitulo: Optional[bool] = None,
+        numeracion_paginas: Optional[bool] = None,
     ) -> None:
         if not hasattr(self, "user_config") or self.user_config is None:
             return
         data = self.user_config.load_app_config()
         comp = data.setdefault("comportamiento", {})
         ui = data.setdefault("interfaz", {})
+        compil = data.setdefault("compilacion", {})
         if permitir_capitulos_no_cte is not None:
             comp["permitir_capitulos_no_cte"] = bool(permitir_capitulos_no_cte)
         if traer_estructura_al_crear_fase is not None:
@@ -7090,6 +7128,18 @@ class CROARMainWindow(QMainWindow):
             ui["mostrar_barra_principal"] = bool(mostrar_barra_principal)
         if mostrar_barra_estado is not None:
             ui["mostrar_barra_estado"] = bool(mostrar_barra_estado)
+        if marcadores_seccion is not None:
+            compil["marcadores_seccion"] = bool(marcadores_seccion)
+        if marcadores_archivo is not None:
+            compil["marcadores_archivo"] = bool(marcadores_archivo)
+        if marcadores_importados is not None:
+            compil["marcadores_importados"] = bool(marcadores_importados)
+        if portada_e_indice is not None:
+            compil["portada_e_indice"] = bool(portada_e_indice)
+        if portadas_capitulo is not None:
+            compil["portadas_capitulo"] = bool(portadas_capitulo)
+        if numeracion_paginas is not None:
+            compil["numeracion_paginas"] = bool(numeracion_paginas)
         self.user_config.save_app_config(data)
 
     def _action_open_config_folder(self) -> None:
