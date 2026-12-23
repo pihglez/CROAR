@@ -4931,6 +4931,15 @@ class CROARMainWindow(QMainWindow):
         target_phase.documentos = new_docs
         self.config._normalize_order(target_phase)
 
+    def _create_load_project_menu(self, parent: Optional[QWidget] = None) -> QMenu:
+        """
+        Crea y puebla el menú de 'Cargar proyecto...' ('Abrir...' + hasta 10 recientes)
+        reutilizando la misma lógica para la barra principal y el menú hamburguesa.
+        """
+        menu = QMenu(parent or self)
+        self._populate_load_json_menu(menu)
+        return menu
+
     def _create_phase_and_select(self, phase_key: str, phase_title: str, is_custom: bool = False):
         source_phase = self.config.get_active_phase()
         created = self.config.create_phase(phase_key, phase_title)
@@ -5379,14 +5388,10 @@ class CROARMainWindow(QMainWindow):
     def _on_toggle_main_toolbar(self, checked: bool) -> None:
         visible = bool(checked)
         self._show_main_toolbar_pref = visible
-        tb = self._get_main_toolbar()
-        if tb is not None:
-            tb.blockSignals(True)
-            tb.setVisible(visible)
-            tb.blockSignals(False)
+        self._apply_saved_toolbar_visibility()
         sb = getattr(self, "status_bar", None)
         self._save_user_app_config_values(
-            mostrar_barra_estado=sb.isVisible() if sb is not None else True,
+            mostrar_barra_estado=sb.isVisible() if sb is not None else self._is_status_bar_visible(),
             mostrar_barra_principal=visible,
         )
         if sb is not None:
@@ -5394,14 +5399,18 @@ class CROARMainWindow(QMainWindow):
             sb.showMessage(f"Barra principal {estado}.")
 
     def _on_toolbar_visibility_changed(self, visible: bool) -> None:
-        self._show_main_toolbar_pref = bool(visible)
+        new_vis = bool(visible)
+        prev_vis = bool(getattr(self, "_show_main_toolbar_pref", False))
+        self._show_main_toolbar_pref = new_vis
+        if new_vis == prev_vis:
+            return
         sb = getattr(self, "status_bar", None)
         self._save_user_app_config_values(
-            mostrar_barra_estado=sb.isVisible() if sb is not None else True,
-            mostrar_barra_principal=bool(visible),
+            mostrar_barra_estado=sb.isVisible() if sb is not None else self._is_status_bar_visible(),
+            mostrar_barra_principal=new_vis,
         )
         if sb is not None:
-            estado = "visible" if visible else "oculta"
+            estado = "visible" if new_vis else "oculta"
             sb.showMessage(f"Barra principal {estado}.")
 
     def _on_toggle_section_covers(self, checked: bool):
@@ -5447,8 +5456,16 @@ class CROARMainWindow(QMainWindow):
             else:
                 tb.addAction(entry)
 
+        if getattr(self, "act_open_json", None) is not None:
+            btn_open = tb.widgetForAction(self.act_open_json)
+            if isinstance(btn_open, QToolButton):
+                load_menu = self._create_load_project_menu(btn_open)
+                load_menu.aboutToShow.connect(lambda m=load_menu: self._populate_load_json_menu(m))
+                btn_open.setMenu(load_menu)
+                btn_open.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+
         # Por defecto oculta en la primera ejecución hasta aplicar la configuración persistida
-        tb.setVisible(False)
+        # tb.setVisible(False)
 
     def _show_hamburger_menu(self):
         menu = QMenu(self)
@@ -5457,8 +5474,12 @@ class CROARMainWindow(QMainWindow):
             if entry == "separator":
                 menu.addSeparator()
             elif getattr(self, "act_open_json", None) is not None and entry is self.act_open_json:
-                load_submenu = menu.addMenu("Cargar proyecto...")
-                self._populate_load_json_menu(load_submenu)
+                load_submenu = self._create_load_project_menu(menu)
+                load_submenu.setTitle("Cargar proyecto...")
+                load_submenu.aboutToShow.connect(
+                    lambda m=load_submenu: self._populate_load_json_menu(m)
+                )
+                menu.addMenu(load_submenu)
             else:
                 menu.addAction(entry)
 
@@ -5666,6 +5687,10 @@ class CROARMainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._confirm_discard_unsaved_changes("Salir"):
+            self._save_user_app_config_values(
+                mostrar_barra_principal=self._is_main_toolbar_visible(),
+                mostrar_barra_estado=self._is_status_bar_visible(),
+            )
             event.accept()
         else:
             event.ignore()
@@ -5679,6 +5704,11 @@ class CROARMainWindow(QMainWindow):
             paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
             self._handle_dropped_paths_on_section(self.current_section, paths)
             event.acceptProposedAction()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_saved_toolbar_visibility()
+        self._apply_saved_status_bar_visibility()
 
     def _handle_dropped_paths_on_section(self, target_section: str, paths: List[str]):
         if not paths:
@@ -6586,32 +6616,57 @@ class CROARMainWindow(QMainWindow):
             self._set_current_section(fallback_sec, active_phase)
 
     def _action_load_json(self):
-        """Abre el menú de 'Cargar proyecto...' bajo el botón de la barra si está visible."""
+        """
+        Abre el menú bajo el botón 'Cargar Proyecto' si se invoca desde la barra
+        principal visible; en caso contrario (p. ej. atajo Ctrl+O), abre el diálogo.
+        """
         tb = self._get_main_toolbar()
-        if tb is not None and tb.isVisible():
-            self._show_load_json_menu()
-        else:
-            self._open_json_file_dialog()
+        sender_obj = self.sender()
+        btn_widget = (
+            tb.widgetForAction(self.act_open_json)
+            if tb is not None and getattr(self, "act_open_json", None) is not None
+            else None
+        )
+
+        if tb is not None and tb.isVisible() and btn_widget is not None:
+            if sender_obj is btn_widget or (
+                isinstance(btn_widget, QToolButton)
+                and btn_widget.menu() is not None
+                and sender_obj is self.act_open_json
+            ):
+                self._show_load_json_menu()
+                return
+
+        self._open_json_file_dialog()
 
     def _show_load_json_menu(self) -> None:
         """
-        Despliega el menú bajo el botón 'Cargar Proyecto...' de la barra principal
-        únicamente cuando la barra principal está visible.
+        Despliega el menú 'Abrir...' y recientes bajo el botón 'Cargar Proyecto'
+        de la barra principal, alineando su esquina superior izquierda con la esquina
+        inferior izquierda del botón.
         """
         tb = self._get_main_toolbar()
         if tb is None or not tb.isVisible():
+            self._open_json_file_dialog()
             return
 
-        menu = QMenu(self)
-        self._populate_load_json_menu(menu)
+        btn_widget = (
+            tb.widgetForAction(self.act_open_json)
+            if getattr(self, "act_open_json", None) is not None
+            else None
+        )
+        if btn_widget is None or not btn_widget.isVisible():
+            self._open_json_file_dialog()
+            return
 
-        btn_widget = None
-        if hasattr(self, "act_open_json"):
-            btn_widget = tb.widgetForAction(self.act_open_json)
+        if isinstance(btn_widget, QToolButton) and btn_widget.menu() is not None:
+            menu = btn_widget.menu()
+            self._populate_load_json_menu(menu)
+        else:
+            menu = self._create_load_project_menu(self)
 
-        if btn_widget is not None and btn_widget.isVisible():
-            pos = btn_widget.mapToGlobal(QPoint(0, btn_widget.height()))
-            menu.exec(pos)
+        anchor_pos = btn_widget.mapToGlobal(QPoint(0, btn_widget.height()))
+        menu.exec(anchor_pos)
 
     def _open_json_file_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -6658,7 +6713,12 @@ class CROARMainWindow(QMainWindow):
         tb = self._get_main_toolbar()
         visible = bool(getattr(self, "_show_main_toolbar_pref", False))
         if tb is not None:
+            view_action = tb.toggleViewAction()
             tb.blockSignals(True)
+            if view_action is not None:
+                view_action.blockSignals(True)
+                view_action.setChecked(visible)
+                view_action.blockSignals(False)
             tb.setVisible(visible)
             tb.blockSignals(False)
 
@@ -7220,11 +7280,15 @@ class CROARMainWindow(QMainWindow):
 
     def _set_status_bar_visible(self, visible: bool, *, persist: bool = True) -> None:
         target = bool(visible)
+        self._show_status_bar_pref = target
         if hasattr(self, "status_bar") and self.status_bar is not None:
             self.status_bar.setVisible(target)
         self._sync_status_bar_action_text()
         if persist:
-            self._save_user_app_config_values(mostrar_barra_estado=target)
+            self._save_user_app_config_values(
+                mostrar_barra_estado=target,
+                mostrar_barra_principal=self._is_main_toolbar_visible(),
+            )
 
     def _on_toggle_status_bar(self) -> None:
         self._set_status_bar_visible(not self._is_status_bar_visible(), persist=True)
